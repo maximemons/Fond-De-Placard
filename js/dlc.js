@@ -107,3 +107,29 @@ export function nextLot(p) {
 }
 
 export const sameLots = (a, b) => JSON.stringify(a.filter(isValidLot)) === JSON.stringify(b.filter(isValidLot));
+
+/* ---------- Restes ouverts (produit entamé, rangé à part avec sa propre DLC) ---------- */
+
+/** Restes ouverts valides { id, qty, date, categoryId }, du plus proche au plus lointain. */
+export function openedOf(p) {
+  return (Array.isArray(p?.opened) ? p.opened : [])
+    .filter(o => !!o && !!parseDate(o.date) && Number(o.qty) > 0)
+    .map(o => ({ id: String(o.id || ""), date: o.date, qty: Number(o.qty), categoryId: String(o.categoryId || "") }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+/** Restes ouverts dont la date approche (ou est passée). */
+export function expiringOpened(p) {
+  return openedOf(p).filter(o => daysUntil(o.date) <= DLC_WARN_DAYS);
+}
+
+export const openedTotal = p => Math.round(openedOf(p).reduce((s, o) => s + o.qty, 0) * 1000) / 1000;
+
+/** ¼, ½, ¾ ou « 40 % » pour la part qui reste. */
+export function fractionLabel(f) {
+  const v = Math.round(Number(f) * 100) / 100;
+  if (v === 0.25) return "¼";
+  if (v === 0.5) return "½";
+  if (v === 0.75) return "¾";
+  return `${Math.round(v * 100)} %`;
+}

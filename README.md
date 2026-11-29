@@ -19,6 +19,8 @@ Le bouton code-barres, au centre de la barre du bas, ouvre la caméra. Trois mod
 - **+ Entrée** : chaque scan ajoute une unité (idéal pour ranger les courses) ;
 - **− Sortie** : chaque scan retire une unité (produit consommé, bouteille vide).
 
+Un code peut représenter **plusieurs unités** : scanner le pack de 6 bouteilles ajoute (ou sort) 6 d’un coup, scanner la bouteille seule en ajoute 1 (voir **Codes-barres et quantité par scan** plus bas). Après une **sortie**, le bouton **Entamé** permet de dire qu’on n’a consommé qu’une partie (voir **Produit entamé**).
+
 Chaque mouvement peut être **annulé** juste après. Un code peut aussi être saisi à la main sous la caméra. La lampe s’allume si le téléphone le permet.
 
 ### Code-barres inconnu
@@ -47,7 +49,9 @@ Le scanner utilise le détecteur intégré au navigateur quand il existe (Chrome
   - **Alerter à partir de** : 0 pour être prévenu quand il n’y en a plus, 2 ou 3 pour s’y prendre plus tôt ;
   - **Quantité à racheter** : proposée sur la liste de courses ;
   - **Nom sur la liste de courses** : facultatif, un nom simple (« Lait » plutôt que « Lait demi-écrémé UHT Lactel 1 l ») est mieux rangé par rayon dans ListMe.
-- **Codes-barres** : ajouter (scan ou saisie) ou retirer. Si un code appartient déjà à un autre produit, l’appli propose de le déplacer.
+- **Codes-barres et quantité par scan** : ajouter (scan ou saisie) ou retirer. Chaque code porte son propre **« 1 scan = N »** : 1 pour la bouteille, 6 pour le pack de 6. Si un code appartient déjà à un autre produit, l’appli propose de le déplacer. Quand on associe un code inconnu à un produit existant depuis le scanner, l’appli demande combien d’unités il représente.
+- **Produit entamé** : réglages utilisés quand on ne consomme qu’une partie (voir plus bas), au même titre que l’alerte de stock : **DLC après ouverture** (en jours, 4 par défaut), **reste proposé** (¼, ½ ou ¾) et **rangement du reste** (automatique : « Frigo »).
+- **Sortir en partie** (produit déjà enregistré) : voir **Produit entamé**.
 - **Supprimer** le produit (pour tout le foyer).
 
 ## Dates limites (DLC)
@@ -60,10 +64,20 @@ Chaque produit peut porter une **liste de dates limites**, chacune avec sa quant
 - Quand le stock baisse (−, scan de sortie, grand inventaire), les unités dont la date est la plus proche partent en premier.
 - **3 jours avant** une date (réglable avec `DLC_WARN_DAYS` dans `js/dlc.js`), une notification apparaît dans la cloche, et elle y reste tant que le lot n’est pas retiré.
 
+## Produit entamé
+
+Pour une conserve de tomates dont on n’a utilisé que la moitié : on sort la boîte du stock, et **le reste est suivi à part**, avec sa propre date limite.
+
+- **Où** : le bouton ◐ à droite de chaque ligne de produit, le bouton **Sortir en partie** de la fiche ou du scanner (mode « Choisir »), ou **Entamé** juste après un scan en mode **− Sortie**.
+- **Dans le dialogue** : quantité sortie, part qui reste (¼, ½, ¾ ou un pourcentage libre), nombre de jours pour le finir, et rangement du reste (le frigo par défaut). Les valeurs proposées viennent de la **fiche du produit** (voir **Produit entamé** plus haut) ; elles se changent à chaque fois si besoin.
+- **Effet** : le stock baisse d’une unité (les unités datées les plus proches partent en premier) et un **reste ouvert** apparaît (« 0,5 boîte · Frigo, DLC dans 4 jours »). Il ne compte pas dans le stock : l’alerte de rachat reste calculée sur les unités fermées.
+- **Suivi** : une étiquette **entamé** s’affiche sur la ligne du produit ; la fiche liste les **Restes ouverts** avec un bouton **Terminé** ; la cloche prévient `DLC_WARN_DAYS` jours avant la date (« Tomates (entamé) : à finir ») et propose **Terminé** pour le retirer.
+
 ## Notifications (cloche)
 
 La cloche, en haut à droite à côté du profil, rassemble :
 
+- les **restes ouverts à finir** (« Tomates (entamé) : à finir ») : **Terminé** les retire ;
 - les **dates limites proches ou dépassées** (« Yaourt nature : bientôt périmé, Périme dans 2 jours ») : un appui ouvre la fiche, **Retirer** propose « Consommé ou jeté » (le lot sort du stock) ou « Enlever seulement la date » ;
 - les **produits à racheter** (« Racheter Lait ») : un appui ouvre les Courses.
 
@@ -147,7 +161,7 @@ Projet : `fond-de-placard-5eb12`.
 2. **Authentication** › Paramètres › **Domaines autorisés** : ajouter le domaine GitHub Pages, par ex. `maximemons.github.io`.
 3. **Authentication** › Modèles : passer les e-mails (confirmation d’adresse, réinitialisation du mot de passe) en **français** si besoin.
 4. **Firestore Database** : créer la base (mode production, région `eur3` ou `europe-west` conseillée).
-5. Publier les règles de `firestore.rules` : console Firestore › **Règles** (coller puis Publier), ou en ligne de commande :
+5. Publier les règles de `firestore.rules` (à republier après chaque mise à jour du fichier : la dernière version valide aussi les champs `opened` et `barcodeQty`) : console Firestore › **Règles** (coller puis Publier), ou en ligne de commande :
 
 ```
 npm install -g firebase-tools
@@ -219,6 +233,8 @@ households/{hid}                   name, ownerUid, memberUids[], members{uid: {e
                                    invitedEmails[], categories[{id, name, icon}], listmeLink,
                                    lastInventoryAt, lastInventoryBy
 households/{hid}/products/{id}     name, brand, format, emoji, unit, categoryId, qty, barcodes[],
+                                   barcodeQty{code: unités par scan}, openedDays, openedFraction,
+                                   openedCategoryId, opened[{id, qty, date, categoryId}],
                                    alert, threshold, restockQty, listName, imageUrl, source,
                                    hasPhoto, photoAt, sentAt, boughtLevel, lots[{id, date, qty}],
                                    createdAt, updatedAt, updatedBy

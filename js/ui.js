@@ -74,7 +74,7 @@ export function persist(promise, okMsg) {
 
 /* ---------- Dialogues (remplacent confirm(), ignoré dans certaines applis installées) ---------- */
 
-function mountDialog(inner, onDone) {
+export function mountDialog(inner, onDone) {
   const wrap = document.createElement("div");
   wrap.className = "dialog-backdrop";
   wrap.innerHTML = `<div class="dialog" role="alertdialog" aria-modal="true" aria-describedby="dialog-msg">${inner}</div>`;
