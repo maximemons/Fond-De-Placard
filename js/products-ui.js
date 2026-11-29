@@ -9,6 +9,11 @@ export function emojiOf(p) {
 }
 
 export function thumbHtml(p, cls = "") {
+  // Reste entamé sans photo à lui : on reprend celle du produit d'origine.
+  if (p?.openedFrom && !p.hasPhoto && !p.imageUrl) {
+    const parent = state.products.find(x => x.id === p.openedFrom);
+    if (parent && (parent.hasPhoto || parent.imageUrl)) p = { ...parent, emoji: p.emoji || parent.emoji };
+  }
   const emoji = esc(emojiOf(p));
   if (p?.hasPhoto && p.id) {
     return `<span class="thumb ${cls}" data-photo="${esc(p.id)}" aria-hidden="true">${emoji}</span>`;

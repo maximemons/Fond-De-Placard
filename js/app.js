@@ -7,7 +7,7 @@ import {
 
 import {
   $, $$, esc, norm, toNum, fmtQty, fmtDate, toast, persist, confirmDialog, choiceDialog, promptDialog, newId,
-  openSheet, compressImage, vibrate, mountDialog
+  openSheet, compressImage, vibrate
 } from "./ui.js";
 import {
   state, subscribe, onHouseholdLost, loadUserHousehold, findInvites, createHousehold, watch, resetState,
@@ -16,12 +16,9 @@ import {
   renameHousehold, setListmeLink, inviteEmail, cancelInvite, removeMember, joinHousehold, leaveHousehold,
   myEmail, myName, uid, isOwner, updateMyMemberInfo,
   needsRestock, isBoughtAwaiting, expiringProducts, recordPurchase, addLots,
-  barcodeQtyOf, openedCategoryFor, partialOut, finishOpened
+  packOf, isLeftover, leftoversOf, canKeepLeftover, keepLeftover, DEFAULT_OPENED_DAYS, DEFAULT_OPENED_PORTION
 } from "./store.js";
-import {
-  lotsOf, lotsTotal, nextLot, daysUntil, dlcShort, dlcText, fmtDlc, DLC_WARN_DAYS,
-  openedOf, openedTotal, fractionLabel, todayStr
-} from "./dlc.js";
+import { lotsOf, lotsTotal, nextLot, daysUntil, dlcShort, dlcText, fmtDlc, todayStr, DLC_WARN_DAYS } from "./dlc.js";
 import { initNotifications, refreshNotifications } from "./notifications.js";
 import { UNITS, unitOf, stepOf, qtyLabel, FRESH, CATEGORY_ICONS } from "./catalog.js";
 import { openScanner } from "./scanner.js";
@@ -245,18 +242,21 @@ function itemRow(p) {
   const unit = unitOf(p.unit).short;
   const lot = p.qty > 0 ? nextLot(p) : null;
   const lotSoon = lot && daysUntil(lot.date) <= DLC_WARN_DAYS;
-  const sub = [subLine(p), lot && !lotSoon ? `DLC ${fmtDlc(lot.date)}` : ""].filter(Boolean).join(" · ");
-  const ops = openedOf(p);
-  const op = ops[0] || null;
-  const opSoon = op && daysUntil(op.date) <= DLC_WARN_DAYS;
+  const rest = leftoversOf(p);
+  const restQty = Math.round(rest.reduce((n, x) => n + x.qty, 0) * 1000) / 1000;
+  const sub = [
+    subLine(p),
+    lot && !lotSoon ? `DLC ${fmtDlc(lot.date)}` : "",
+    restQty ? `+ ${qtyLabel(restQty, p.unit)} entamé` : ""
+  ].filter(Boolean).join(" · ");
   const tags = [
-    op ? `<span class="tag ${opSoon ? "tag--dlc" : "tag--open"} ${daysUntil(op.date) < 0 ? "is-over" : ""}" title="${esc(dlcText(op.date))}"><i class="fa-solid fa-circle-half-stroke" aria-hidden="true"></i> ${esc(fmtQty(openedTotal(p)))} entamé · ${esc(dlcShort(op.date))}</span>` : "",
+    isLeftover(p) ? `<span class="tag tag--opened"><i class="fa-solid fa-utensils" aria-hidden="true"></i> Entamé</span>` : "",
     lotSoon ? `<span class="tag tag--dlc ${daysUntil(lot.date) < 0 ? "is-over" : ""}" title="${esc(dlcText(lot.date))}"><i class="fa-regular fa-calendar-xmark" aria-hidden="true"></i> ${esc(dlcShort(lot.date))}</span>` : "",
     low ? `<span class="tag">${p.sentAt ? "Sur la liste" : "À racheter"}</span>` : "",
     bought ? `<span class="tag tag--sent">Acheté</span>` : ""
   ].filter(Boolean).join("");
   return `
-    <li class="item ${low ? "is-low" : ""} ${p.qty <= 0 && !op ? "is-empty" : ""}" data-id="${esc(p.id)}">
+    <li class="item ${low ? "is-low" : ""} ${p.qty <= 0 ? "is-empty" : ""}" data-id="${esc(p.id)}">
       <button type="button" class="item-open" data-open>
         ${thumbHtml(p)}
         <span class="item-text">
@@ -265,7 +265,6 @@ function itemRow(p) {
           ${tags ? `<span class="tags">${tags}</span>` : ""}
         </span>
       </button>
-      ${p.qty > 0 ? `<button type="button" class="icon-btn item-partial" data-partial aria-label="Sortir ${esc(p.name)} en partie" title="Sortir en partie (reste mis de côté)"><i class="fa-solid fa-circle-half-stroke"></i></button>` : ""}
       <div class="stepper" role="group" aria-label="Stock de ${esc(p.name)}">
         <button type="button" data-delta="-${step}" aria-label="Sortir ${fmtQty(step)} ${esc(unit)}" ${p.qty <= 0 ? "disabled" : ""}>−</button>
         <output aria-live="polite" title="${esc(stockText(p))}">${fmtQty(p.qty)}</output>
@@ -279,18 +278,160 @@ function bindItemRows(root, update) {
     const p = state.products.find(x => x.id === li.dataset.id);
     if (!p) return;
     $("[data-open]", li).onclick = () => openProductSheet({ product: p });
-    $("[data-partial]", li)?.addEventListener("click", async () => {
-      if (await openPartial(p)) { vibrate(15); update(); }
-    });
     $$("[data-delta]", li).forEach(b => b.onclick = () => {
-      const wasLow = needsRestock(p);
-      const { applied, done } = changeQty(p, toNum(b.dataset.delta));
+      const delta = toNum(b.dataset.delta);
+      if (delta < 0) { removeFromStock(p, -delta, update); return; }
+      const { applied, done } = changeQty(p, delta);
       if (!applied) return;
       vibrate(15);
       persist(done);
-      if (!wasLow && needsRestock(p)) toast(`${p.name} est à racheter`);
       update();
     });
+  });
+}
+
+/* =========================================================
+   Sortie de stock, avec reste entamé éventuel
+   ========================================================= */
+
+/** Sort « amount » du stock, sans question. Renvoie la variation appliquée. */
+function applyOut(p, amount) {
+  const wasLow = needsRestock(p);
+  const { applied, done } = changeQty(p, -amount);
+  if (!applied) return 0;
+  vibrate(15);
+  persist(done);
+  if (!wasLow && needsRestock(p)) toast(`${p.name} est à racheter`);
+  return applied;
+}
+
+/**
+ * Sortie depuis les placards : si le produit se garde une fois entamé,
+ * on demande s'il a été consommé en entier ou s'il en reste.
+ */
+async function removeFromStock(p, amount, after) {
+  if (canKeepLeftover(p)) {
+    const c = await choiceDialog(`Sortie : ${p.name}`, [
+      { label: "Tout consommé", value: "all", kind: "primary" },
+      { label: "Entamé, je garde le reste", value: "keep" }
+    ], { detail: `${qtyLabel(Math.min(amount, p.qty), p.unit)} sort du stock.` });
+    if (!c) return;
+    if (c === "keep") { openLeftoverSheet(p, Math.min(amount, p.qty), after); return; }
+  }
+  if (applyOut(p, amount)) after?.();
+}
+
+const PORTIONS = [
+  { v: 0.25, label: "¼" }, { v: 1 / 3, label: "⅓" }, { v: 0.5, label: "½" }, { v: 2 / 3, label: "⅔" }, { v: 0.75, label: "¾" }
+];
+
+/** Pas du compteur de la part gardée : ¼ pour un produit compté à la pièce, ½ pas sinon. */
+const keptStepOf = p => (stepOf(p) === 1 ? 0.25 : stepOf(p) / 2);
+
+function openedCategoryOf(p) {
+  if (p.openedCategoryId && categoryOf(p.openedCategoryId)) return p.openedCategoryId;
+  const fridge = categories().find(c => norm(c.name) === "frigo" || norm(c.name).includes("refrigerateur"));
+  return fridge?.id || p.categoryId || "";
+}
+
+function leftoverFormHtml(p, amount) {
+  const portion = p.openedPortion > 0 && p.openedPortion < 1 ? p.openedPortion : DEFAULT_OPENED_PORTION;
+  const kept = Math.round(amount * portion / keptStepOf(p)) * keptStepOf(p) || keptStepOf(p);
+  const days = Number.isFinite(Number(p.openedDays)) ? Number(p.openedDays) : DEFAULT_OPENED_DAYS;
+  const catId = openedCategoryOf(p);
+  return `
+    <div class="leftover" data-leftover>
+      <div class="stepper-field">
+        <span><strong>Part gardée</strong><small>Sur ${esc(qtyLabel(amount, p.unit))} sorti${amount > 1 ? "s" : ""}</small></span>
+        ${stepperHtml("kept", kept, keptStepOf(p), { label: "Part gardée", min: keptStepOf(p) })}
+      </div>
+      <div class="portion-chips" role="group" aria-label="Part gardée">
+        ${PORTIONS.map(x => `<button type="button" data-portion="${x.v}" aria-pressed="${Math.abs(x.v - portion) < 0.01}">${x.label}</button>`).join("")}
+      </div>
+      <label class="field">
+        <span class="field-label">Rangé dans</span>
+        <select name="leftoverCat">${categories().map(c => `<option value="${esc(c.id)}" ${c.id === catId ? "selected" : ""}>${esc(c.icon)} ${esc(c.name)}</option>`).join("")}<option value="" ${!catId ? "selected" : ""}>Sans rangement</option></select>
+      </label>
+      <label class="field">
+        <span class="field-label">À consommer avant</span>
+        <input type="date" name="leftoverDate" value="${days > 0 ? todayStr(days) : ""}" min="${todayStr(0)}">
+        <span class="field-help" data-leftover-hint></span>
+      </label>
+    </div>`;
+}
+
+function bindLeftoverForm(root, p, amount) {
+  const box = $("[data-leftover]", root);
+  const kept = bindStepper($('[data-stepper="kept"]', box), () => syncChips());
+  const date = $('[name="leftoverDate"]', box);
+  const cat = $('[name="leftoverCat"]', box);
+  const hint = $("[data-leftover-hint]", box);
+  const syncChips = () => {
+    const ratio = kept.read() / amount;
+    $$("[data-portion]", box).forEach(b => b.setAttribute("aria-pressed", String(Math.abs(+b.dataset.portion - ratio) < 0.01)));
+  };
+  const syncHint = () => {
+    const c = categoryOf(cat.value);
+    hint.textContent = `${date.value ? dlcText(date.value) + ". " : "Sans date limite. "}Le reste apparaîtra ${c ? `dans ${c.name}` : "dans les placards"} sous le nom « ${p.name} (reste) ».`;
+  };
+  $$("[data-portion]", box).forEach(b => b.onclick = () => {
+    const st = keptStepOf(p);
+    kept.set(Math.max(st, Math.round(amount * +b.dataset.portion / st) * st));
+    syncChips();
+  });
+  date.addEventListener("change", syncHint);
+  cat.addEventListener("change", syncHint);
+  syncHint();
+  return {
+    /** { kept, categoryId, date } ou null (avec un message) si la saisie est incorrecte. */
+    read() {
+      const k = Math.round(kept.read() * 1000) / 1000;
+      if (!(k > 0)) { toast("Indique la part gardée.", { error: true }); return null; }
+      if (k > amount) { toast(`On ne peut pas garder plus que ce qui est sorti (${qtyLabel(amount, p.unit)}).`, { error: true }); return null; }
+      if (date.value && daysUntil(date.value) === Infinity) { toast("La date n’est pas valide.", { error: true }); return null; }
+      return { kept: k, categoryId: cat.value, date: date.value };
+    }
+  };
+}
+
+/** Sort l'unité entamée et range le reste (les deux écritures partent ensemble). */
+function applyLeftover(p, amount, { kept, categoryId, date }) {
+  const applied = applyOut(p, amount);
+  if (!applied) return false;
+  persist(keepLeftover(p, kept, { categoryId, date }));
+  return true;
+}
+
+function leftoverToast(p, res) {
+  const c = categoryOf(res.categoryId);
+  return `${qtyLabel(res.kept, p.unit)} de ${p.name} gardé${c ? ` (${c.name})` : ""}${res.date ? `, DLC ${fmtDlc(res.date)}` : ""}`;
+}
+
+function openLeftoverSheet(p, amount, after) {
+  openSheet({
+    title: "Produit entamé",
+    body: `
+      <div class="scan-result">
+        ${thumbHtml(p)}
+        <span class="item-text">
+          <strong>${esc(p.name)}</strong>
+          <small>En stock : ${esc(stockText(p))}</small>
+        </span>
+      </div>
+      ${leftoverFormHtml(p, amount)}`,
+    footer: `<button type="button" class="btn btn-ghost" data-cancel>Annuler</button>
+             <button type="button" class="btn btn-primary" data-ok><i class="fa-solid fa-check"></i> Valider</button>`,
+    onMount(el, entry) {
+      hydrateThumbs(el);
+      const form = bindLeftoverForm(el, p, amount);
+      $("[data-cancel]", el).onclick = () => history.back();
+      $("[data-ok]", el).onclick = () => {
+        const res = form.read();
+        if (!res) return;
+        if (!applyLeftover(p, amount, res)) { entry.close(); return; }
+        entry.close(() => { toast(leftoverToast(p, res)); after?.(); });
+      };
+    }
   });
 }
 
@@ -348,103 +489,6 @@ function openAddSheet() {
       draw();
       setTimeout(() => input.focus(), 250);
     }
-  });
-}
-
-/* =========================================================
-   Sortie en partie : une partie consommée, le reste mis de côté avec une DLC courte
-   ========================================================= */
-
-/**
- * Ouvre le dialogue « sortir en partie » d'un produit. Les valeurs proposées viennent de sa fiche
- * (DLC après ouverture, reste par défaut, rangement du reste). Renvoie true si quelque chose a été enregistré.
- *  - alreadyOut : le stock a déjà été décrémenté (scan en mode Sortie) ; amount = quantité concernée.
- */
-function openPartial(p, { alreadyOut = false, amount = null } = {}) {
-  return new Promise(resolve => {
-    const step = stepOf(p);
-    const startAmount = Math.max(step, Number(amount) || step);
-    const fracs = [0.25, 0.5, 0.75];
-    let remaining = Number(p.openedFraction) > 0 && Number(p.openedFraction) < 1 ? Number(p.openedFraction) : 0.5;
-    let days = Math.max(1, Math.round(Number(p.openedDays)) || 4);
-    const placeId = openedCategoryFor(p);
-    const placeOptions = categories().map(c => `<option value="${esc(c.id)}" ${c.id === placeId ? "selected" : ""}>${esc(c.icon)} ${esc(c.name)}</option>`).join("")
-      + `<option value="" ${!placeId ? "selected" : ""}>Sans rangement</option>`;
-
-    const { wrap, done } = mountDialog(`
-      <p id="dialog-msg" class="dialog-msg">${esc(p.name)} : sortie en partie</p>
-      <p class="dialog-detail">${alreadyOut ? "Tu l’as déjà sorti du stock. " : ""}Une partie est consommée, le reste est mis de côté avec sa propre date limite.</p>
-      <div class="partial">
-        ${alreadyOut ? "" : `
-        <div class="stepper-field">
-          <span><strong>Quantité sortie</strong><small>Ce que tu prends dans le stock</small></span>
-          ${stepperHtml("amount", startAmount, step, { min: step, label: "Quantité sortie" })}
-        </div>`}
-        <div class="field">
-          <span class="field-label">Combien en reste-t-il ?</span>
-          <div class="seg partial-fracs" role="group" aria-label="Part qui reste">
-            ${fracs.map(f => `<button type="button" data-frac="${f}" aria-pressed="false">${fractionLabel(f)}</button>`).join("")}
-            <button type="button" data-frac="custom" aria-pressed="false">Autre</button>
-          </div>
-        </div>
-        <div class="stepper-field">
-          <span><strong>À finir sous</strong><small data-days-hint></small></span>
-          ${stepperHtml("days", days, 1, { min: 1, label: "Jours avant la date limite" })}
-        </div>
-        <label class="field">
-          <span class="field-label">Mis de côté dans</span>
-          <select data-place>${placeOptions}</select>
-        </label>
-        <p class="field-help" data-summary></p>
-      </div>
-      <div class="dialog-actions">
-        <button type="button" class="btn btn-ghost" data-no>Annuler</button>
-        <button type="button" class="btn btn-primary" data-ok>Mettre de côté</button>
-      </div>`, v => resolve(!!v));
-
-    const amountS = alreadyOut ? null : bindStepper($('[data-stepper="amount"]', wrap), () => sync());
-    const daysS = bindStepper($('[data-stepper="days"]', wrap), v => { days = Math.max(1, Math.round(v) || 1); sync(); });
-
-    function sync() {
-      const isPreset = f => Math.abs(f - remaining) < 0.001;
-      $$("[data-frac]", wrap).forEach(b => {
-        const on = b.dataset.frac === "custom" ? !fracs.some(isPreset) : isPreset(+b.dataset.frac);
-        b.setAttribute("aria-pressed", String(on));
-        if (b.dataset.frac === "custom") b.textContent = on ? fractionLabel(remaining) : "Autre";
-      });
-      $("[data-days-hint]", wrap).textContent = `jours, jusqu’au ${fmtDlc(todayStr(days))}`;
-      const amt = amountS ? amountS.read() : startAmount;
-      $("[data-summary]", wrap).textContent =
-        `Il restera ${qtyLabel(Math.round(amt * remaining * 1000) / 1000, p.unit)} (${fractionLabel(remaining)}), à finir avant le ${fmtDlc(todayStr(days))}.`;
-    }
-
-    $$("[data-frac]", wrap).forEach(b => b.onclick = async () => {
-      if (b.dataset.frac !== "custom") { remaining = +b.dataset.frac; sync(); return; }
-      const v = await promptDialog("Quelle part reste-t-il ? (en %)", {
-        type: "number", value: String(Math.round(remaining * 100)), confirmLabel: "Valider", maxLength: 2
-      });
-      const n = Math.round(toNum(v));
-      if (n >= 1 && n <= 99) { remaining = n / 100; sync(); }
-      else if (v) toast("Indique un pourcentage entre 1 et 99.", { error: true });
-    });
-
-    $("[data-no]", wrap).onclick = () => done(false);
-    $("[data-ok]", wrap).onclick = () => {
-      const catId = $("[data-place]", wrap).value;
-      const res = partialOut(p, {
-        amount: amountS ? amountS.read() : startAmount,
-        remaining,
-        days: daysS.read(),
-        categoryId: catId,
-        alreadyOut
-      });
-      if (!res.leftover) { done(false); toast("Rien à mettre de côté.", { error: true }); return; }
-      persist(res.done);
-      done(true);
-      const place = categoryOf(catId)?.name;
-      toast(`${p.name} : ${qtyLabel(res.leftover, p.unit)} mis de côté${place ? ` (${place})` : ""}, à finir avant le ${fmtDlc(res.date)}`);
-    };
-    sync();
   });
 }
 
@@ -553,6 +597,19 @@ function bindLotsEditor(root, { lots = [], step = 1, defaultQty = null, onChange
   return api;
 }
 
+/** Demande combien d'unités représente un scan d'un code (ex. 6 pour un pack de 6). null = annulé. */
+async function askPack(name, unit, current) {
+  const u = unitOf(unit);
+  const v = await promptDialog(`Un scan de ce code correspond à combien ${u.short ? `de ${u.label.toLowerCase()}` : "d’unités"} de « ${name} » ?`, {
+    value: fmtQty(current), inputMode: "decimal", confirmLabel: "Valider", maxLength: 8,
+    detail: "Ex. 6 pour un pack de 6 bouteilles, 1 pour une seule."
+  });
+  if (v === null) return null;
+  const n = Math.round(toNum(v) * 1000) / 1000;
+  if (!(n > 0)) { toast("Indique une quantité supérieure à 0.", { error: true }); return null; }
+  return n;
+}
+
 /**
  * Ouvre la fiche d'un produit.
  * product : produit existant (modification), ou prefill : valeurs de départ (création).
@@ -562,11 +619,12 @@ function openProductSheet({ product = null, prefill = {}, onSaved = null } = {})
   const base = {
     name: "", brand: "", format: "", emoji: "", unit: "", categoryId: categories()[0]?.id || "",
     qty: 1, barcodes: [], alert: false, threshold: 0, restockQty: 1, listName: "", imageUrl: "", source: "",
-    barcodeQty: {}, openedDays: 4, openedFraction: 0.5, openedCategoryId: "",
+    packs: {}, keepOpened: false, openedCategoryId: "", openedDays: DEFAULT_OPENED_DAYS, openedPortion: DEFAULT_OPENED_PORTION,
     ...(product || {}), ...prefill
   };
   const codes = [...(base.barcodes || [])];
-  const codeQty = { ...(base.barcodeQty || {}) }; // unités ajoutées par scan, par code (absent = unité par défaut)
+  const packs = { ...(base.packs || {}) }; // code → quantité par scan (pack)
+  const leftoverParent = base.openedFrom ? state.products.find(x => x.id === base.openedFrom) : null;
   const moves = []; // codes repris à un autre produit : { from, code }
   let photo; // undefined = inchangée, null = retirée, texte = nouvelle
   let imageUrl = base.imageUrl || "";
@@ -620,9 +678,6 @@ function openProductSheet({ product = null, prefill = {}, onSaved = null } = {})
         ${stepperHtml("qty", base.qty, stepOf(base), { label: "Quantité en stock", lg: true })}
         <small data-qty-unit>${esc(unitOf(base.unit).label)}</small>
       </div>
-      ${!isNew && base.qty > 0 ? `<button type="button" class="btn btn-ghost btn-block" data-partial style="margin-top:10px"><i class="fa-solid fa-circle-half-stroke"></i> Sortir en partie (le reste est mis de côté)</button>` : ""}
-
-      <div data-opened-box style="margin-top:14px"></div>
 
       <fieldset class="field" style="margin-top:14px" data-lots-field>
         <legend class="field-label">Dates limites (DLC)</legend>
@@ -630,27 +685,32 @@ function openProductSheet({ product = null, prefill = {}, onSaved = null } = {})
         <span class="field-help">Indique combien en ont chaque date : la cloche prévient ${DLC_WARN_DAYS} jours avant. Quand le stock baisse, les dates les plus proches partent en premier.</span>
       </fieldset>
 
-      <fieldset class="field" style="margin-top:14px">
-        <legend class="field-label">Produit entamé</legend>
-        <div class="sub-panel">
-          <div class="stepper-field">
-            <span><strong>DLC après ouverture</strong><small>Jours pour le finir une fois entamé</small></span>
-            ${stepperHtml("openedDays", base.openedDays || 4, 1, { min: 1, label: "DLC après ouverture, en jours" })}
-          </div>
-          <label class="field">
-            <span class="field-label">Reste proposé</span>
-            <select name="openedFraction">${[0.25, 0.5, 0.75].map(f => `<option value="${f}" ${Math.abs(f - (Number(base.openedFraction) || 0.5)) < 0.001 ? "selected" : ""}>${fractionLabel(f)}</option>`).join("")}</select>
-          </label>
-          <label class="field">
-            <span class="field-label">Mis de côté dans</span>
-            <select name="openedCategoryId">
-              <option value="">Automatique (Frigo)</option>
-              ${categories().map(c => `<option value="${esc(c.id)}" ${c.id === base.openedCategoryId ? "selected" : ""}>${esc(c.icon)} ${esc(c.name)}</option>`).join("")}
-            </select>
-          </label>
+      ${base.openedFrom ? `
+      <p class="notice" style="margin-top:14px"><span><i class="fa-solid fa-utensils" aria-hidden="true"></i> Reste entamé${leftoverParent ? ` de « ${esc(leftoverParent.name)} »` : ""}. Il disparaît du placard quand son stock arrive à 0.</span></p>` : `
+      <div class="switch-row" style="margin-top:14px">
+        <span><strong>Se garde une fois entamé</strong><small>À la sortie, proposer de ranger le reste (ex. au frigo)</small></span>
+        <label class="switch"><input type="checkbox" name="keepOpened" ${base.keepOpened ? "checked" : ""} aria-label="Se garde une fois entamé"><span></span></label>
+      </div>
+      <div class="sub-panel ${base.keepOpened ? "" : "hidden"}" data-opened-panel style="margin-top:8px">
+        <label class="field">
+          <span class="field-label">Rangement une fois entamé</span>
+          <select name="openedCategoryId">
+            <option value="" ${!base.openedCategoryId ? "selected" : ""}>Automatique (Frigo s’il existe)</option>
+            ${categories().map(c => `<option value="${esc(c.id)}" ${c.id === base.openedCategoryId ? "selected" : ""}>${esc(c.icon)} ${esc(c.name)}</option>`).join("")}
+          </select>
+        </label>
+        <div class="stepper-field">
+          <span><strong>À consommer dans</strong><small>Jours après ouverture (0 = pas de date)</small></span>
+          ${stepperHtml("openedDays", base.openedDays ?? DEFAULT_OPENED_DAYS, 1, { label: "Jours avant la date limite après ouverture" })}
         </div>
-        <span class="field-help">Quand tu ne consommes qu’une partie, le reste est suivi à part avec cette date limite (et la cloche te prévient).</span>
-      </fieldset>
+        <label class="field">
+          <span class="field-label">Part gardée proposée</span>
+          <select name="openedPortion">
+            ${PORTIONS.map(x => `<option value="${x.v}" ${Math.abs(x.v - (base.openedPortion || DEFAULT_OPENED_PORTION)) < 0.01 ? "selected" : ""}>${x.label} de l’unité entamée</option>`).join("")}
+          </select>
+          <span class="field-help">Modifiable à chaque sortie. La date limite du reste est suivie par la cloche comme les autres DLC.</span>
+        </label>
+      </div>`}
 
       <div class="switch-row" style="margin-top:14px">
         <span><strong>Alerte de stock</strong><small>L’ajouter aux courses quand il en reste peu</small></span>
@@ -673,13 +733,13 @@ function openProductSheet({ product = null, prefill = {}, onSaved = null } = {})
       </div>
 
       <fieldset class="field" style="margin-top:14px">
-        <legend class="field-label">Codes-barres et quantité par scan</legend>
+        <legend class="field-label">Codes-barres</legend>
         <div class="codes" data-codes></div>
         <div class="row">
           <button type="button" class="btn btn-ghost btn-small" data-scan-code><i class="fa-solid fa-barcode"></i> Scanner</button>
           <button type="button" class="btn btn-ghost btn-small" data-type-code><i class="fa-solid fa-keyboard"></i> Saisir</button>
         </div>
-        <span class="field-help">Un même produit peut avoir plusieurs codes (autre marque, autre format…). Indique combien d’unités ajoute un scan de chaque code : 1 pour la bouteille, 6 pour le pack de 6.</span>
+        <span class="field-help">Un même produit peut avoir plusieurs codes (autre marque, autre format…). Appuie sur <strong>×1</strong> pour indiquer qu’un code correspond à un pack : scanner un pack de 6 ajoute alors 6 au stock.</span>
       </fieldset>
 
       ${base.source ? `<p class="source-note" style="margin-top:12px">Informations trouvées sur ${esc(base.source)}, base ouverte et collaborative.</p>` : ""}
@@ -701,6 +761,9 @@ function openProductSheet({ product = null, prefill = {}, onSaved = null } = {})
       const qtyS = bindStepper($('[data-stepper="qty"]', el), () => { qtyTouched = true; dirty = true; });
       const thrS = bindStepper($('[data-stepper="threshold"]', el), () => { dirty = true; });
       const resS = bindStepper($('[data-stepper="restockQty"]', el), () => { dirty = true; });
+      const daysEl = $('[data-stepper="openedDays"]', el);
+      const daysS = daysEl ? bindStepper(daysEl, () => { dirty = true; }) : null;
+      form.keepOpened?.addEventListener("change", () => $("[data-opened-panel]", el).classList.toggle("hidden", !form.keepOpened.checked));
       const lotsEd = bindLotsEditor($("[data-lots-field]", el), {
         lots: lotsOf(base),
         step: stepOf(base),
@@ -711,40 +774,10 @@ function openProductSheet({ product = null, prefill = {}, onSaved = null } = {})
         onChange: () => { dirty = true; }
       });
 
-      const openS = bindStepper($('[data-stepper="openedDays"]', el), () => { dirty = true; });
-
       form.unit.addEventListener("change", () => {
         const u = unitOf(form.unit.value);
         [qtyS, thrS, resS, lotsEd].forEach(s => s.setStep(u.step));
         $("[data-qty-unit]", el).textContent = u.label;
-        drawCodes();
-      });
-
-      // Restes ouverts de ce produit : on peut les marquer terminés sans quitter la fiche.
-      const drawOpened = () => {
-        const box = $("[data-opened-box]", el);
-        const list = product ? openedOf(product) : [];
-        box.innerHTML = list.length ? `
-          <h3 class="block-title">Restes ouverts</h3>
-          <ul class="rows">${list.map(o => {
-            const place = categoryOf(o.categoryId)?.name;
-            return `<li class="notif ${daysUntil(o.date) <= DLC_WARN_DAYS ? "notif--soon" : ""}">
-              <span class="rows-text"><strong>${esc(qtyLabel(o.qty, product.unit))}${place ? ` · ${esc(place)}` : ""}</strong>
-              <small>${esc(dlcText(o.date))} · DLC ${esc(fmtDlc(o.date))}</small></span>
-              <button type="button" class="btn btn-ghost btn-small" data-finish="${esc(o.id)}">Terminé</button>
-            </li>`;
-          }).join("")}</ul>` : "";
-        $$("[data-finish]", box).forEach(b => b.onclick = () => {
-          persist(finishOpened(product, b.dataset.finish));
-          toast("Reste retiré");
-          drawOpened();
-        });
-      };
-      drawOpened();
-
-      $("[data-partial]", el)?.addEventListener("click", async () => {
-        if (dirty) { toast("Enregistre d’abord tes modifications.", { error: true }); return; }
-        if (await openPartial(product)) entry.close();
       });
       form.alert.addEventListener("change", () => $("[data-alert-panel]", el).classList.toggle("hidden", !form.alert.checked));
       form.categoryId.addEventListener("change", async () => {
@@ -788,26 +821,34 @@ function openProductSheet({ product = null, prefill = {}, onSaved = null } = {})
       cameraInput.onchange = onFile(cameraInput);
       galleryInput.onchange = onFile(galleryInput);
 
-      function drawCodes() {
-        const step = stepOf({ unit: form.unit.value });
+      const curUnit = () => ({ unit: form.unit.value });
+      const packValue = c => (packs[c] > 0 ? packs[c] : stepOf(curUnit()));
+      const packText = c => {
+        const u = unitOf(form.unit.value).short;
+        return `×${fmtQty(packValue(c))}${u ? ` ${u}` : ""}`;
+      };
+      const drawCodes = () => {
         $("[data-codes]", el).innerHTML = codes.length
-          ? codes.map((c, i) => `<div class="code-row" data-code="${esc(c)}">
-              <span class="code-num">${esc(c)}</span>
-              <span class="code-per"><small>1 scan =</small>${stepperHtml(`bq-${i}`, codeQty[c] ?? step, step, { min: step, label: `Quantité ajoutée par le code ${c}` })}</span>
-              <button type="button" class="icon-btn" data-rm="${esc(c)}" aria-label="Retirer le code ${esc(c)}"><i class="fa-solid fa-xmark"></i></button>
-            </div>`).join("")
+          ? codes.map(c => `<span class="code-chip">${esc(c)}
+              <button type="button" class="code-pack ${packs[c] > 0 && packs[c] !== stepOf(curUnit()) ? "is-pack" : ""}" data-pack="${esc(c)}" aria-label="Quantité par scan du code ${esc(c)} : ${esc(packText(c))}">${esc(packText(c))}</button>
+              <button type="button" data-rm="${esc(c)}" aria-label="Retirer le code ${esc(c)}"><i class="fa-solid fa-xmark"></i></button></span>`).join("")
           : `<span class="muted">Aucun code-barres</span>`;
-        $$(".code-row", el).forEach((row, i) => {
-          const c = row.dataset.code;
-          bindStepper($(`[data-stepper="bq-${i}"]`, row), v => { codeQty[c] = v > 0 ? v : step; dirty = true; });
-        });
         $$("[data-rm]", el).forEach(b => b.onclick = () => {
           codes.splice(codes.indexOf(b.dataset.rm), 1);
-          delete codeQty[b.dataset.rm];
+          delete packs[b.dataset.rm];
           dirty = true;
           drawCodes();
         });
-      }
+        $$("[data-pack]", el).forEach(b => b.onclick = async () => {
+          const c = b.dataset.pack;
+          const v = await askPack(form.name.value.trim() || "ce produit", form.unit.value, packValue(c));
+          if (v === null) return;
+          if (v === stepOf(curUnit())) delete packs[c]; else packs[c] = v;
+          dirty = true;
+          drawCodes();
+        });
+      };
+      form.unit.addEventListener("change", drawCodes);
       drawCodes();
 
       const addCode = async code => {
@@ -820,6 +861,7 @@ function openProductSheet({ product = null, prefill = {}, onSaved = null } = {})
           });
           if (!ok) return;
           moves.push({ from: other, code });
+          if (other.packs?.[code] > 0) packs[code] = other.packs[code];
         }
         codes.push(code);
         dirty = true;
@@ -866,17 +908,20 @@ function openProductSheet({ product = null, prefill = {}, onSaved = null } = {})
           unit: form.unit.value,
           categoryId: form.categoryId.value === "__new" ? "" : form.categoryId.value,
           barcodes: codes,
-          barcodeQty: Object.fromEntries(codes.filter(c => codeQty[c] > 0).map(c => [c, codeQty[c]])),
-          openedDays: openS.read(),
-          openedFraction: Number(form.openedFraction.value) || 0.5,
-          openedCategoryId: form.openedCategoryId.value,
           alert: form.alert.checked,
           threshold: thrS.read(),
           restockQty: resS.read() || stepOf({ unit: form.unit.value }),
           listName: form.listName.value.trim(),
           lots,
-          imageUrl
+          imageUrl,
+          packs: Object.fromEntries(codes.filter(c => packs[c] > 0).map(c => [c, packs[c]]))
         };
+        if (!base.openedFrom) {
+          data.keepOpened = form.keepOpened.checked;
+          data.openedCategoryId = form.openedCategoryId.value;
+          data.openedDays = Math.max(0, Math.round(daysS.read()));
+          data.openedPortion = Number(form.openedPortion.value) || DEFAULT_OPENED_PORTION;
+        }
         if (isNew) data.source = base.source || "";
         if (qtyTouched) data.qty = qtyS.read();
         moves.forEach(m => persist(removeBarcode(m.from, m.code)));
@@ -940,7 +985,6 @@ function flash(ctrl, p, applied, { out = false } = {}) {
       ${thumbHtml(p)}
       <span>${esc(label)}${low && applied ? `<br><span class="tag">À racheter</span>` : ""}</span>
       ${applied > 0 ? `<button type="button" class="btn btn-ghost btn-small" data-dlc aria-label="Ajouter une date limite"><i class="fa-regular fa-calendar-plus"></i> DLC</button>` : ""}
-      ${applied < 0 ? `<button type="button" class="btn btn-ghost btn-small" data-partial aria-label="Seulement consommé en partie"><i class="fa-solid fa-circle-half-stroke"></i> Entamé</button>` : ""}
       ${applied ? `<button type="button" class="btn btn-ghost btn-small" data-undo>Annuler</button>` : ""}
     </div>`);
   $("[data-dlc]", ctrl.panel)?.addEventListener("click", async () => {
@@ -954,18 +998,6 @@ function flash(ctrl, p, applied, { out = false } = {}) {
     ctrl.hold = false;
     ctrl.resume();
   });
-  $("[data-partial]", ctrl.panel)?.addEventListener("click", async () => {
-    ctrl.hold = true;
-    ctrl.pause();
-    // Le stock est déjà décrémenté : on ne fait que mettre le reste de côté.
-    const ok = await openPartial(p, { alreadyOut: true, amount: Math.min(Math.abs(applied), stepOf(p)) });
-    if (ok) {
-      const left = openedOf(p).slice(-1)[0];
-      ctrl.setPanel(`<div class="scan-flash"><span>${esc(p.name)} : il en reste ${esc(stockText(p))}${left ? `, ${esc(qtyLabel(left.qty, p.unit))} entamé jusqu’au ${esc(fmtDlc(left.date))}` : ""}</span></div>`);
-    }
-    ctrl.hold = false;
-    ctrl.resume();
-  });
   hydrateThumbs(ctrl.panel);
   $("[data-undo]", ctrl.panel)?.addEventListener("click", () => {
     const { done } = changeQty(p, -applied);
@@ -974,14 +1006,77 @@ function flash(ctrl, p, applied, { out = false } = {}) {
   });
 }
 
+/**
+ * Sortie au scanner d'un produit qui se garde entamé : tout consommé, ou on garde le reste.
+ * Le scanner reste en pause jusqu'au choix.
+ */
+function scanOutWithLeftover(ctrl, p, amount) {
+  const amt = Math.min(amount, p.qty);
+  ctrl.hold = true;
+  const done = () => {
+    ctrl.hold = false;
+    ctrl.forgetLast();
+    setTimeout(() => { if (!ctrl.hold) ctrl.resume(); }, 900);
+  };
+  const ask = () => {
+    ctrl.setPanel(`
+      <div class="scan-result">
+        ${thumbHtml(p)}
+        <span class="item-text">
+          <strong>${esc(p.name)}</strong>
+          <small>Sortie de ${esc(qtyLabel(amt, p.unit))}, en stock : ${esc(stockText(p))}</small>
+        </span>
+      </div>
+      <div class="row">
+        <button type="button" class="btn btn-primary" data-all><i class="fa-solid fa-check"></i> Tout consommé</button>
+        <button type="button" class="btn btn-ghost" data-keep><i class="fa-solid fa-utensils"></i> Entamé, je garde le reste</button>
+      </div>
+      <button type="button" class="link-btn" data-skip>Annuler</button>`);
+    hydrateThumbs(ctrl.panel);
+    $("[data-all]", ctrl.panel).onclick = () => {
+      const { applied, done: w } = changeQty(p, -amt);
+      persist(w);
+      flash(ctrl, p, applied, { out: true });
+      done();
+    };
+    $("[data-keep]", ctrl.panel).onclick = keep;
+    $("[data-skip]", ctrl.panel).onclick = () => { ctrl.setPanel(""); done(); };
+  };
+  const keep = () => {
+    ctrl.setPanel(`
+      <div class="scan-result">
+        ${thumbHtml(p)}
+        <span class="item-text"><strong>${esc(p.name)}</strong><small>Entamé : que garde-t-on ?</small></span>
+      </div>
+      ${leftoverFormHtml(p, amt)}
+      <div class="row">
+        <button type="button" class="btn btn-ghost" data-back>Retour</button>
+        <button type="button" class="btn btn-primary" data-ok><i class="fa-solid fa-check"></i> Valider</button>
+      </div>`);
+    hydrateThumbs(ctrl.panel);
+    const form = bindLeftoverForm(ctrl.panel, p, amt);
+    $("[data-back]", ctrl.panel).onclick = ask;
+    $("[data-ok]", ctrl.panel).onclick = () => {
+      const res = form.read();
+      if (!res) return;
+      applyLeftover(p, amt, res);
+      ctrl.setPanel(`<div class="scan-flash is-out">${thumbHtml(p)}<span>${esc(leftoverToast(p, res))}<br><small class="muted">Il reste ${esc(stockText(p))} non entamé${p.qty > 1 ? "s" : ""}</small></span></div>`);
+      hydrateThumbs(ctrl.panel);
+      done();
+    };
+  };
+  ask();
+}
+
 async function handleScannedCode(code, ctrl, getMode) {
   const mode = getMode();
   const p = findByCode(code);
 
   if (p) {
+    const amount = packOf(p, code);
+    if (mode === "out" && canKeepLeftover(p)) { scanOutWithLeftover(ctrl, p, amount); return; }
     if (mode === "in" || mode === "out") {
-      // Un pack compte pour plusieurs unités (ex. pack de 6 : +6).
-      const { applied, done } = changeQty(p, (mode === "in" ? 1 : -1) * barcodeQtyOf(p, code));
+      const { applied, done } = changeQty(p, (mode === "in" ? 1 : -1) * amount);
       persist(done);
       flash(ctrl, p, applied, { out: mode === "out" });
       setTimeout(() => { if (!ctrl.hold) ctrl.resume(); }, 700);
@@ -1034,15 +1129,12 @@ async function handleScannedCode(code, ctrl, getMode) {
       title: "Associer le code à…",
       hint: found ? `Code ${code} (${found.name})` : `Code ${code}`,
       onPick: async target => {
-        // Combien d'unités ce code représente-t-il ? (1 pour l'unité, 6 pour un pack de 6…)
-        const asked = await promptDialog(`Combien de ${unitOf(target.unit).short || "pièces"} ce code ajoute-t-il ?`, {
-          type: "number", value: String(stepOf(target)), confirmLabel: "Associer", maxLength: 8
-        });
-        const per = toNum(asked) > 0 ? toNum(asked) : stepOf(target);
-        persist(addBarcode(target, code, per));
+        const pack = await askPack(target.name, target.unit, stepOf(target));
+        if (pack === null) { toast("Code non associé", { action: { label: "Scanner", onClick: openMainScanner } }); return; }
+        persist(addBarcode(target, code, pack));
         if (found?.imageUrl && !target.imageUrl && !target.hasPhoto) persist(updateProduct(target, { imageUrl: found.imageUrl }));
         if (mode === "in" || mode === "out") {
-          const { applied, done } = changeQty(target, (mode === "in" ? 1 : -1) * per);
+          const { applied, done } = changeQty(target, (mode === "in" ? 1 : -1) * pack);
           persist(done);
           toast(`Code associé à ${target.name}${applied ? `, stock : ${stockText(target)}` : ""}`, { action: { label: "Scanner", onClick: openMainScanner } });
         } else {
@@ -1053,28 +1145,29 @@ async function handleScannedCode(code, ctrl, getMode) {
   });
 }
 
-function showKnownProduct(p, ctrl, code) {
+function showKnownProduct(p, ctrl, code = "") {
   const step = stepOf(p);
-  const per = code ? barcodeQtyOf(p, code) : step; // ce code ajoute (ou sort) plusieurs unités ?
+  const pack = code ? packOf(p, code) : step;
   ctrl.setPanel(`
     <div class="scan-result">
       ${thumbHtml(p)}
       <span class="item-text">
         <strong>${esc(p.name)}</strong>
-        <small>En stock : ${esc(stockText(p))}${categoryOf(p.categoryId) ? `, ${esc(categoryOf(p.categoryId).name)}` : ""}${per !== step ? ` · ce code = ${esc(qtyLabel(per, p.unit))}` : ""}</small>
+        <small>En stock : ${esc(stockText(p))}${categoryOf(p.categoryId) ? `, ${esc(categoryOf(p.categoryId).name)}` : ""}</small>
+        ${pack !== step ? `<span class="tag tag--sent"><i class="fa-solid fa-boxes-stacked" aria-hidden="true"></i> Pack : ×${esc(fmtQty(pack))}</span>` : ""}
       </span>
       <button type="button" class="icon-btn" data-open aria-label="Ouvrir la fiche"><i class="fa-solid fa-pen"></i></button>
     </div>
     <div class="scan-actions">
       <button type="button" class="btn btn-label" data-out ${p.qty <= 0 ? "disabled" : ""}><i class="fa-solid fa-minus"></i> Sortir</button>
-      ${stepperHtml("amount", per, step, { label: "Quantité", min: step })}
+      ${stepperHtml("amount", pack, step, { label: "Quantité", min: step })}
       <button type="button" class="btn btn-primary" data-in><i class="fa-solid fa-plus"></i> Ajouter</button>
     </div>
-    <button type="button" class="btn btn-ghost btn-block" data-partial ${p.qty <= 0 ? "disabled" : ""}><i class="fa-solid fa-circle-half-stroke"></i> Sortir en partie (reste mis de côté)</button>
     <button type="button" class="link-btn" data-skip>Scanner autre chose</button>`);
   hydrateThumbs(ctrl.panel);
   const amount = bindStepper($('[data-stepper="amount"]', ctrl.panel));
   const apply = sign => {
+    if (sign < 0 && canKeepLeftover(p)) { ctrl.forgetLast(); scanOutWithLeftover(ctrl, p, Math.max(step, amount.read())); return; }
     const { applied, done } = changeQty(p, sign * Math.max(step, amount.read()));
     persist(done);
     flash(ctrl, p, applied, { out: sign < 0 });
@@ -1083,18 +1176,6 @@ function showKnownProduct(p, ctrl, code) {
   };
   $("[data-in]", ctrl.panel).onclick = () => apply(1);
   $("[data-out]", ctrl.panel).onclick = () => apply(-1);
-  $("[data-partial]", ctrl.panel).onclick = async () => {
-    ctrl.hold = true;
-    ctrl.pause();
-    const ok = await openPartial(p);
-    if (ok) {
-      const left = openedOf(p).slice(-1)[0];
-      ctrl.setPanel(`<div class="scan-flash is-out"><span>${esc(p.name)} : il en reste ${esc(stockText(p))}${left ? `, ${esc(qtyLabel(left.qty, p.unit))} entamé jusqu’au ${esc(fmtDlc(left.date))}` : ""}</span></div>`);
-      ctrl.forgetLast();
-    }
-    ctrl.hold = false;
-    ctrl.resume();
-  };
   $("[data-skip]", ctrl.panel).onclick = () => { ctrl.setPanel(""); ctrl.resume(); };
   $("[data-open]", ctrl.panel).onclick = async () => { await ctrl.closeNow(); openProductSheet({ product: p }); };
 }

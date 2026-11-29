@@ -5,7 +5,7 @@
 import { auth, db } from "./firebase-config.js";
 import { DEFAULT_CATEGORIES, stepOf } from "./catalog.js";
 import { newId, norm } from "./ui.js";
-import { lotsOf, trimLots, mergeLots, sameLots, isValidLot, expiringLots, openedOf, expiringOpened, todayStr } from "./dlc.js";
+import { lotsOf, trimLots, mergeLots, sameLots, isValidLot, expiringLots } from "./dlc.js";
 import {
   collection, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, onSnapshot, query, where,
   writeBatch, serverTimestamp, increment, arrayUnion, arrayRemove, deleteField
@@ -124,9 +124,8 @@ export function watch(hid) {
       const p = { id: d.id, ...d.data() };
       p.qty = Math.max(0, Number(p.qty) || 0);
       p.barcodes = p.barcodes || [];
-      p.barcodeQty = p.barcodeQty && typeof p.barcodeQty === "object" ? p.barcodeQty : {};
+      p.packs = p.packs && typeof p.packs === "object" ? p.packs : {};
       p.lots = lotsOf(p);
-      p.opened = openedOf(p);
       return p;
     });
     state.ready.products = true;
@@ -157,18 +156,25 @@ export function findByCode(code) {
   return state.products.find(p => p.barcodes.includes(code)) || null;
 }
 
-/** Nombre d'unités ajoutées (ou sorties) par un scan de ce code : 1 pièce, 6 pour un pack de 6… */
-export function barcodeQtyOf(p, code) {
-  const n = Number(p?.barcodeQty?.[code]);
-  return n > 0 ? n : stepOf(p);
+/** Quantité ajoutée ou sortie par un scan de ce code (ex. pack de 6 = 6). Par défaut : le pas de l'unité. */
+export function packOf(p, code) {
+  const v = Number(p?.packs?.[code]);
+  return v > 0 ? v : stepOf(p);
 }
 
-/** Rangement où part le reste d'un produit entamé : celui du produit, sinon « Frigo ». */
-export function openedCategoryFor(p) {
-  return categoryOf(p?.openedCategoryId)?.id
-    || categories().find(c => norm(c.name).includes("frigo"))?.id
-    || "";
+/** Reste entamé d'un autre produit (ex. « Conserve de tomate (reste) » au frigo). */
+export const isLeftover = p => !!p?.openedFrom;
+
+/** Restes entamés rattachés à un produit. */
+export function leftoversOf(p) {
+  return state.products.filter(x => x.openedFrom === p.id && x.qty > 0);
 }
+
+/** Le produit propose de garder le reste quand on le sort du stock. */
+export const canKeepLeftover = p => !!p?.keepOpened && !isLeftover(p) && p.qty > 0;
+
+export const DEFAULT_OPENED_DAYS = 4;
+export const DEFAULT_OPENED_PORTION = 0.5;
 
 export function isLow(p) {
   return !!p.alert && p.qty <= (Number(p.threshold) || 0);
@@ -190,7 +196,7 @@ export function lowProducts() {
 }
 
 export function expiringProducts() {
-  return state.products.filter(p => (p.qty > 0 && expiringLots(p).length) || expiringOpened(p).length);
+  return state.products.filter(p => p.qty > 0 && expiringLots(p).length);
 }
 
 /* ---------- Produits ---------- */
@@ -200,35 +206,33 @@ const stamp = () => ({ updatedAt: serverTimestamp(), updatedBy: uid() });
 function cleanProduct(data) {
   const out = {};
   const keys = ["name", "brand", "emoji", "unit", "categoryId", "qty", "barcodes", "alert", "threshold",
-    "restockQty", "listName", "imageUrl", "source", "format", "lots",
-    "barcodeQty", "openedDays", "openedFraction", "openedCategoryId", "opened"];
+    "restockQty", "listName", "imageUrl", "source", "format", "lots", "packs", "keepOpened",
+    "openedCategoryId", "openedDays", "openedPortion", "openedFrom"];
   for (const k of keys) if (data[k] !== undefined) out[k] = data[k];
   if (out.name !== undefined) out.name = String(out.name).trim().slice(0, 120);
   if (out.qty !== undefined) out.qty = Math.max(0, Number(out.qty) || 0);
   if (out.threshold !== undefined) out.threshold = Math.max(0, Number(out.threshold) || 0);
   if (out.restockQty !== undefined) out.restockQty = Math.max(0, Number(out.restockQty) || 0);
+  if (out.packs !== undefined) {
+    const codes = out.barcodes || null;
+    const packs = {};
+    Object.entries(out.packs || {}).slice(0, 30).forEach(([code, v]) => {
+      const n = Math.round((Number(v) || 0) * 1000) / 1000;
+      if (n > 0 && code.length <= 32 && (!codes || codes.includes(code))) packs[code] = n;
+    });
+    out.packs = packs;
+  }
+  if (out.keepOpened !== undefined) out.keepOpened = !!out.keepOpened;
+  if (out.openedCategoryId !== undefined) out.openedCategoryId = String(out.openedCategoryId || "");
+  if (out.openedDays !== undefined) out.openedDays = Math.min(365, Math.max(0, Math.round(Number(out.openedDays) || 0)));
+  if (out.openedPortion !== undefined) {
+    const v = Number(out.openedPortion);
+    out.openedPortion = v > 0 && v < 1 ? v : DEFAULT_OPENED_PORTION;
+  }
   if (out.lots !== undefined) {
     out.lots = (out.lots || []).filter(isValidLot).slice(0, 60)
       .map(l => ({ id: String(l.id || newId()), date: l.date, qty: Math.max(0, Number(l.qty) || 0) }))
       .sort((a, b) => a.date.localeCompare(b.date));
-  }
-  if (out.barcodeQty !== undefined) {
-    const map = {};
-    for (const [code, v] of Object.entries(out.barcodeQty || {})) {
-      const n = Math.round(Number(v) * 1000) / 1000;
-      if (/^[A-Za-z0-9\-.]{4,32}$/.test(code) && n > 0) map[code] = n;
-    }
-    out.barcodeQty = map;
-  }
-  if (out.openedDays !== undefined) out.openedDays = Math.min(365, Math.max(1, Math.round(Number(out.openedDays)) || 4));
-  if (out.openedFraction !== undefined) {
-    const f = Number(out.openedFraction);
-    out.openedFraction = f > 0 && f < 1 ? Math.round(f * 100) / 100 : 0.5;
-  }
-  if (out.openedCategoryId !== undefined) out.openedCategoryId = String(out.openedCategoryId || "");
-  if (out.opened !== undefined) {
-    out.opened = openedOf({ opened: out.opened }).slice(0, 30)
-      .map(o => ({ id: o.id || newId(), qty: o.qty, date: o.date, categoryId: o.categoryId }));
   }
   return out;
 }
@@ -238,8 +242,8 @@ export function createProduct(data, photo) {
   const batch = writeBatch(db);
   const payload = {
     qty: 0, barcodes: [], alert: false, threshold: 0, restockQty: 1, unit: "", emoji: "",
-    brand: "", listName: "", imageUrl: "", source: "", format: "", lots: [],
-    barcodeQty: {}, openedDays: 4, openedFraction: 0.5, openedCategoryId: "", opened: [],
+    brand: "", listName: "", imageUrl: "", source: "", format: "", lots: [], packs: {},
+    keepOpened: false, openedCategoryId: "", openedDays: DEFAULT_OPENED_DAYS, openedPortion: DEFAULT_OPENED_PORTION,
     ...cleanProduct(data),
     hasPhoto: !!photo,
     photoAt: photo ? Date.now() : 0,
@@ -283,11 +287,14 @@ export function deleteProduct(p) {
   return batch.commit();
 }
 
-// Champs à écrire pour une variation de stock d (déjà arrondie, non nulle) ; met à jour p en local.
-function deltaPatch(p, d) {
+/** Ajoute (delta > 0) ou sort (delta < 0) du stock. Renvoie la variation réellement appliquée. */
+export function changeQty(p, delta) {
   const cur = Math.max(0, Number(p.qty) || 0);
+  let d = delta < 0 ? -Math.min(-delta, cur) : delta;
+  d = Math.round(d * 1000) / 1000;
+  if (!d) return { applied: 0, done: Promise.resolve() };
   const next = Math.round((cur + d) * 1000) / 1000;
-  const data = { qty: increment(d) };
+  const data = { qty: increment(d), ...stamp() };
   if (p.sentAt && next > (Number(p.threshold) || 0)) data.sentAt = null;
   if (next > (Number(p.threshold) || 0) && p.boughtLevel != null) { data.boughtLevel = null; p.boughtLevel = null; }
   // Sortie de stock : les unités datées les plus proches partent en premier.
@@ -296,49 +303,9 @@ function deltaPatch(p, d) {
     if (!sameLots(lots, lotsOf(p))) { data.lots = lots; p.lots = lots; }
   }
   p.qty = next; // reflet immédiat dans l'interface
-  return data;
-}
-
-/** Ajoute (delta > 0) ou sort (delta < 0) du stock. Renvoie la variation réellement appliquée. */
-export function changeQty(p, delta) {
-  const cur = Math.max(0, Number(p.qty) || 0);
-  let d = delta < 0 ? -Math.min(-delta, cur) : delta;
-  d = Math.round(d * 1000) / 1000;
-  if (!d) return { applied: 0, done: Promise.resolve() };
-  const data = { ...deltaPatch(p, d), ...stamp() };
+  // Reste entamé terminé : il disparaît du placard.
+  if (isLeftover(p) && next <= 0) return { applied: d, done: deleteProduct(p) };
   return { applied: d, done: updateDoc(productRef(p.id), data) };
-}
-
-/**
- * Sortie partielle : une partie de « amount » est consommée, le reste est suivi à part
- * (liste « opened ») avec sa propre DLC et son rangement (frigo…).
- *  - remaining : part qui reste (0,5 = la moitié)
- *  - days : DLC après ouverture, en jours
- *  - alreadyOut : le stock a déjà été décrémenté (ex. scan en mode Sortie) : on ne le retouche pas
- * Renvoie { leftover, date, categoryId, done }.
- */
-export function partialOut(p, { amount, remaining = 0.5, days = 4, categoryId = "", alreadyOut = false }) {
-  const cur = Math.max(0, Number(p.qty) || 0);
-  let taken = Math.max(0, Number(amount) || 0);
-  if (!alreadyOut) taken = Math.min(taken, cur);
-  taken = Math.round(taken * 1000) / 1000;
-  const leftover = Math.round(taken * Math.min(0.99, Math.max(0.01, remaining)) * 1000) / 1000;
-  if (!(leftover > 0)) return { leftover: 0, date: "", categoryId, done: Promise.resolve() };
-
-  const data = { ...stamp() };
-  if (!alreadyOut && taken > 0) Object.assign(data, deltaPatch(p, -taken));
-  const entry = { id: newId(), qty: leftover, date: todayStr(Math.max(1, Math.round(days) || 1)), categoryId: categoryId || "" };
-  const opened = [...openedOf(p), entry].slice(-30);
-  data.opened = opened;
-  p.opened = opened;
-  return { leftover, date: entry.date, categoryId: entry.categoryId, done: updateDoc(productRef(p.id), data) };
-}
-
-/** Reste ouvert fini (ou jeté) : il sort de la liste des restes. */
-export function finishOpened(p, openedId) {
-  const opened = openedOf(p).filter(o => o.id !== openedId);
-  p.opened = opened;
-  return updateDoc(productRef(p.id), { opened, ...stamp() });
 }
 
 /**
@@ -386,7 +353,45 @@ export function consumeLot(p, lotId) {
   if (p.boughtLevel != null && next < p.boughtLevel) data.boughtLevel = null;
   p.qty = next;
   p.lots = lots;
+  if (isLeftover(p) && next <= 0) return deleteProduct(p);
   return updateDoc(productRef(p.id), data);
+}
+
+/**
+ * Produit entamé : la part gardée part dans un produit « reste » (ex. au frigo),
+ * avec sa propre date limite. Un reste existant au même endroit est complété.
+ * À appeler après avoir sorti l'unité entamée du stock du produit d'origine.
+ */
+export function keepLeftover(parent, kept, { categoryId = "", date = "" } = {}) {
+  const q = Math.round(Math.max(0, Number(kept) || 0) * 1000) / 1000;
+  if (!q) return Promise.resolve();
+  const newLot = date && isValidLot({ date, qty: q }) ? [{ id: newId(), date, qty: q }] : [];
+  const existing = state.products.find(x => x.openedFrom === parent.id && (x.categoryId || "") === (categoryId || ""));
+  if (existing) {
+    const next = Math.round((existing.qty + q) * 1000) / 1000;
+    const data = { qty: increment(q), ...stamp() };
+    if (newLot.length) {
+      const lots = trimLots(mergeLots(lotsOf(existing), newLot, newId), next);
+      data.lots = lots;
+      existing.lots = lots;
+    }
+    existing.qty = next;
+    return updateDoc(productRef(existing.id), data);
+  }
+  const { done } = createProduct({
+    name: `${parent.name} (reste)`.slice(0, 120),
+    brand: parent.brand || "",
+    format: parent.format || "",
+    emoji: parent.emoji || categoryOf(parent.categoryId)?.icon || "",
+    unit: parent.unit || "",
+    categoryId,
+    qty: q,
+    lots: newLot,
+    imageUrl: parent.imageUrl || "",
+    openedFrom: parent.id,
+    alert: false
+  });
+  return done;
 }
 
 /** Lot dont la date est fausse ou déjà retiré à la main : on enlève juste la date. */
@@ -396,24 +401,23 @@ export function dropLot(p, lotId) {
   return updateDoc(productRef(p.id), { lots, ...stamp() });
 }
 
-/** qty : nombre d'unités ajoutées par un scan de ce code (omis = unité par défaut du produit). */
-export function addBarcode(p, code, qty) {
+/** pack : quantité ajoutée par un scan de ce code (facultatif, ex. 6 pour un pack de 6). */
+export function addBarcode(p, code, pack) {
   const data = { barcodes: arrayUnion(code), ...stamp() };
-  if (qty != null && Number(qty) > 0) {
-    const map = { ...(p.barcodeQty || {}), [code]: Math.round(Number(qty) * 1000) / 1000 };
-    data.barcodeQty = map;
-    p.barcodeQty = map;
+  const n = Number(pack);
+  if (n > 0 && n !== stepOf(p)) {
+    data.packs = { ...(p.packs || {}), [code]: Math.round(n * 1000) / 1000 };
+    p.packs = data.packs;
   }
   return updateDoc(productRef(p.id), data);
 }
 
 export function removeBarcode(p, code) {
   const data = { barcodes: arrayRemove(code), ...stamp() };
-  if (p.barcodeQty && code in p.barcodeQty) {
-    const map = { ...p.barcodeQty };
-    delete map[code];
-    data.barcodeQty = map;
-    p.barcodeQty = map;
+  if (p.packs && code in p.packs) {
+    const { [code]: _gone, ...rest } = p.packs;
+    data.packs = rest;
+    p.packs = rest;
   }
   return updateDoc(productRef(p.id), data);
 }
@@ -437,6 +441,11 @@ export async function applyInventory(entries) {
   const commits = chunks.map(chunk => {
     const batch = writeBatch(db);
     chunk.forEach(({ product, qty }) => {
+      if (isLeftover(product) && qty <= 0) {
+        batch.delete(productRef(product.id));
+        if (product.hasPhoto) batch.delete(imageRef(product.id));
+        return;
+      }
       const data = { qty: Math.max(0, qty), ...stamp() };
       if (product.sentAt && qty > (Number(product.threshold) || 0)) data.sentAt = null;
       if (product.boughtLevel != null && (qty > (Number(product.threshold) || 0) || qty < product.boughtLevel)) data.boughtLevel = null;
@@ -582,8 +591,6 @@ export async function joinHousehold(target, { copy = false } = {}) {
         const nid = doc(productsCol(target.id)).id;
         batch.set(productRef(nid, target.id), {
           ...rest, categoryId: map[p.categoryId] || "", sentAt: null, boughtLevel: null,
-          openedCategoryId: map[p.openedCategoryId] || "",
-          opened: (p.opened || []).map(o => ({ ...o, categoryId: map[o.categoryId] || "" })),
           createdAt: serverTimestamp(), ...stamp()
         });
         if (p.hasPhoto) {

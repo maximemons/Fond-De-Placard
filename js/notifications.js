@@ -5,8 +5,8 @@
 // (si l'utilisateur l'a activée sur cet appareil depuis le panneau de la cloche).
 
 import { $, $$, esc, fmtDate, openSheet, persist, toast, choiceDialog } from "./ui.js";
-import { state, lowProducts, consumeLot, dropLot, finishOpened, categoryOf } from "./store.js";
-import { expiringLots, expiringOpened, daysUntil, dlcText, fmtDlc, DLC_WARN_DAYS } from "./dlc.js";
+import { state, lowProducts, consumeLot, dropLot } from "./store.js";
+import { expiringLots, daysUntil, dlcText, fmtDlc, DLC_WARN_DAYS } from "./dlc.js";
 import { qtyLabel } from "./catalog.js";
 import { thumbHtml, hydrateThumbs, stockText, byName } from "./products-ui.js";
 import { openProductSheet } from "./app.js";
@@ -45,21 +45,8 @@ function savePushed(set) {
   try { localStorage.setItem(pushedKey(), JSON.stringify([...set])); } catch { /* stockage plein */ }
 }
 
-/** « 0,5 boîte (½) · Frigo » */
-function openedLabel(p, o) {
-  const place = categoryOf(o.categoryId)?.name;
-  return `${qtyLabel(o.qty, p.unit)}${place ? ` · ${place}` : ""}`;
-}
-
 function notifContent(n) {
   const { p } = n;
-  if (n.kind === "opened") {
-    return {
-      title: `${p.name} (entamé) : ${n.stage === "over" ? "à jeter" : "à finir"}`,
-      body: `${dlcText(n.item.date)} · ${openedLabel(p, n.item)}`,
-      target: "notifs"
-    };
-  }
   if (n.kind === "dlc") {
     return {
       title: `${p.name} : ${n.stage === "over" ? "périmé" : "bientôt périmé"}`,
@@ -113,7 +100,7 @@ function pushBrowserNotifs(list, seen) {
   if (!toShow.length) return;
 
   if (toShow.length > MAX_SEPARATE) {
-    const dlc = toShow.filter(n => n.kind !== "restock").length;
+    const dlc = toShow.filter(n => n.kind === "dlc").length;
     const restock = toShow.length - dlc;
     const parts = [];
     if (dlc) parts.push(`${dlc} date${dlc > 1 ? "s" : ""} limite${dlc > 1 ? "s" : ""}`);
@@ -213,13 +200,6 @@ export function computeNotifications() {
       dlc.push({ key: `d:${p.id}:${lot.id}:${stage}`, kind: "dlc", stage, p, lot, days });
     }
   }
-  for (const p of state.products) {
-    for (const item of expiringOpened(p)) {
-      const days = daysUntil(item.date);
-      const stage = days < 0 ? "over" : days === 0 ? "today" : "soon";
-      dlc.push({ key: `o:${p.id}:${item.id}:${stage}`, kind: "opened", stage, p, item, days });
-    }
-  }
   dlc.sort((a, b) => a.days - b.days || byName(a.p, b.p));
   const restock = lowProducts()
     .sort((a, b) => (!!a.sentAt - !!b.sentAt) || byName(a, b))
@@ -273,19 +253,6 @@ function dlcRow(n) {
     </li>`;
 }
 
-function openedRow(n) {
-  const { p, item, stage } = n;
-  return `
-    <li class="notif notif--${stage}" data-key="${esc(n.key)}">
-      ${thumbHtml(p)}
-      <button type="button" class="rows-text rows-btn" data-open-product="${esc(p.id)}">
-        <strong>${esc(p.name)} (entamé) : ${stage === "over" ? "à jeter" : "à finir"}</strong>
-        <small>${esc(dlcText(item.date))} · ${esc(openedLabel(p, item))} · DLC ${esc(fmtDlc(item.date))}</small>
-      </button>
-      <button type="button" class="btn btn-ghost btn-small" data-opened="${esc(p.id)}|${esc(item.id)}">Terminé</button>
-    </li>`;
-}
-
 function restockRow(n) {
   const { p } = n;
   return `
@@ -308,7 +275,7 @@ export function openNotifications() {
       const box = $("[data-notifs]", el);
       mountBrowserRow($("[data-push-row]", el));
       panelDraw = list => {
-        const dlc = list.filter(n => n.kind !== "restock");
+        const dlc = list.filter(n => n.kind === "dlc");
         const restock = list.filter(n => n.kind === "restock");
         if (!list.length) {
           box.innerHTML = `
@@ -322,7 +289,7 @@ export function openNotifications() {
           ${dlc.length ? `
           <section>
             <h3 class="block-title">Dates limites</h3>
-            <ul class="rows">${dlc.map(n => (n.kind === "opened" ? openedRow(n) : dlcRow(n))).join("")}</ul>
+            <ul class="rows">${dlc.map(dlcRow).join("")}</ul>
           </section>` : ""}
           ${restock.length ? `
           <section style="margin-top:${dlc.length ? "22px" : "0"}">
@@ -338,14 +305,6 @@ export function openNotifications() {
         $$("[data-open-product]", box).forEach(b => b.onclick = () => {
           const p = state.products.find(x => x.id === b.dataset.openProduct);
           if (p) openProductSheet({ product: p });
-        });
-        $$("[data-opened]", box).forEach(b => b.onclick = () => {
-          const [pid, itemId] = b.dataset.opened.split("|");
-          const p = state.products.find(x => x.id === pid);
-          if (!p) return;
-          persist(finishOpened(p, itemId));
-          toast(`${p.name} : reste retiré`);
-          refreshNotifications();
         });
         $$("[data-lot]", box).forEach(b => b.onclick = async () => {
           const [pid, lotId] = b.dataset.lot.split("|");

@@ -74,7 +74,7 @@ export function persist(promise, okMsg) {
 
 /* ---------- Dialogues (remplacent confirm(), ignoré dans certaines applis installées) ---------- */
 
-export function mountDialog(inner, onDone) {
+function mountDialog(inner, onDone) {
   const wrap = document.createElement("div");
   wrap.className = "dialog-backdrop";
   wrap.innerHTML = `<div class="dialog" role="alertdialog" aria-modal="true" aria-describedby="dialog-msg">${inner}</div>`;
@@ -122,14 +122,15 @@ export function choiceDialog(message, choices, { detail = "", cancelLabel = "Ann
   });
 }
 
-export function promptDialog(message, { value = "", placeholder = "", confirmLabel = "Valider", type = "text", maxLength = 80 } = {}) {
+export function promptDialog(message, { value = "", placeholder = "", confirmLabel = "Valider", type = "text", maxLength = 80, inputMode = "", detail = "" } = {}) {
   return new Promise(resolve => {
     const { wrap, done } = mountDialog(`
       <form>
         <label class="field">
           <span id="dialog-msg" class="dialog-msg">${esc(message)}</span>
-          <input type="${type}" value="${esc(value)}" placeholder="${esc(placeholder)}" maxlength="${maxLength}" required>
+          <input type="${type}" value="${esc(value)}" placeholder="${esc(placeholder)}" maxlength="${maxLength}" ${inputMode ? `inputmode="${inputMode}"` : ""} required>
         </label>
+        ${detail ? `<p class="dialog-detail">${esc(detail)}</p>` : ""}
         <div class="dialog-actions">
           <button type="button" class="btn btn-ghost" data-no>Annuler</button>
           <button type="submit" class="btn btn-primary">${esc(confirmLabel)}</button>

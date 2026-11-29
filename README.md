@@ -19,15 +19,13 @@ Le bouton code-barres, au centre de la barre du bas, ouvre la caméra. Trois mod
 - **+ Entrée** : chaque scan ajoute une unité (idéal pour ranger les courses) ;
 - **− Sortie** : chaque scan retire une unité (produit consommé, bouteille vide).
 
-Un code peut représenter **plusieurs unités** : scanner le pack de 6 bouteilles ajoute (ou sort) 6 d’un coup, scanner la bouteille seule en ajoute 1 (voir **Codes-barres et quantité par scan** plus bas). Après une **sortie**, le bouton **Entamé** permet de dire qu’on n’a consommé qu’une partie (voir **Produit entamé**).
-
-Chaque mouvement peut être **annulé** juste après. Un code peut aussi être saisi à la main sous la caméra. La lampe s’allume si le téléphone le permet.
+Chaque mouvement peut être **annulé** juste après. Un code-barres réglé comme **pack** (voir plus bas) ajoute ou sort directement toutes ses unités : scanner le pack de 6 bouteilles d’eau ajoute 6 bouteilles. Un code peut aussi être saisi à la main sous la caméra. La lampe s’allume si le téléphone le permet.
 
 ### Code-barres inconnu
 
 - Le code est cherché dans les bases ouvertes **Open Food Facts**, **Open Beauty Facts**, **Open Pet Food Facts** et **Open Products Facts** : nom, marque, format et photo sont repris, et un rangement est proposé (surgelé → Congélateur, vin → Cave, produit laitier → Frigo…).
 - **Ajouter ce produit** ouvre la fiche pré-remplie, à corriger si besoin.
-- **C’est un produit déjà dans le placard** associe ce nouveau code à un produit existant : un même produit peut avoir **plusieurs codes-barres** (autre marque, autre format, nouvel emballage).
+- **C’est un produit déjà dans le placard** associe ce nouveau code à un produit existant : un même produit peut avoir **plusieurs codes-barres** (autre marque, autre format, nouvel emballage). L’appli demande alors à combien d’unités correspond un scan de ce code (1 pour une bouteille, 6 pour le pack).
 - Seul le code-barres est envoyé à ces bases, jamais une donnée du compte.
 
 Le scanner utilise le détecteur intégré au navigateur quand il existe (Chrome sur Android) et sinon la bibliothèque **ZXing** embarquée (iPhone, Firefox). Les codes UPC-A (12 chiffres) sont ramenés à leur équivalent EAN-13 pour qu’un produit soit reconnu de la même façon sur tous les téléphones.
@@ -49,9 +47,12 @@ Le scanner utilise le détecteur intégré au navigateur quand il existe (Chrome
   - **Alerter à partir de** : 0 pour être prévenu quand il n’y en a plus, 2 ou 3 pour s’y prendre plus tôt ;
   - **Quantité à racheter** : proposée sur la liste de courses ;
   - **Nom sur la liste de courses** : facultatif, un nom simple (« Lait » plutôt que « Lait demi-écrémé UHT Lactel 1 l ») est mieux rangé par rayon dans ListMe.
-- **Codes-barres et quantité par scan** : ajouter (scan ou saisie) ou retirer. Chaque code porte son propre **« 1 scan = N »** : 1 pour la bouteille, 6 pour le pack de 6. Si un code appartient déjà à un autre produit, l’appli propose de le déplacer. Quand on associe un code inconnu à un produit existant depuis le scanner, l’appli demande combien d’unités il représente.
-- **Produit entamé** : réglages utilisés quand on ne consomme qu’une partie (voir plus bas), au même titre que l’alerte de stock : **DLC après ouverture** (en jours, 4 par défaut), **reste proposé** (¼, ½ ou ¾) et **rangement du reste** (automatique : « Frigo »).
-- **Sortir en partie** (produit déjà enregistré) : voir **Produit entamé**.
+- **Codes-barres** : ajouter (scan ou saisie) ou retirer. Si un code appartient déjà à un autre produit, l’appli propose de le déplacer (avec sa quantité de pack).
+  - **Quantité par scan (packs)** : à côté de chaque code, le bouton **×1** règle combien d’unités ce code représente. Ex. le produit « Bouteille d’eau » a le code de la bouteille (×1) et celui du pack (×6) : scanner le pack en entrée ajoute 6 bouteilles. En mode **Choisir**, le compteur démarre à la quantité du pack.
+- **Se garde une fois entamé** : pour une conserve, une brique de crème, un pot de sauce…
+  - **Rangement une fois entamé** : où part le reste (par défaut le rangement « Frigo » s’il existe) ;
+  - **À consommer dans** : nombre de jours avant la date limite du reste (4 par défaut, 0 = sans date) ;
+  - **Part gardée proposée** : ¼, ⅓, ½, ⅔ ou ¾ de l’unité entamée (½ par défaut).
 - **Supprimer** le produit (pour tout le foyer).
 
 ## Dates limites (DLC)
@@ -64,20 +65,19 @@ Chaque produit peut porter une **liste de dates limites**, chacune avec sa quant
 - Quand le stock baisse (−, scan de sortie, grand inventaire), les unités dont la date est la plus proche partent en premier.
 - **3 jours avant** une date (réglable avec `DLC_WARN_DAYS` dans `js/dlc.js`), une notification apparaît dans la cloche, et elle y reste tant que le lot n’est pas retiré.
 
-## Produit entamé
+## Produits entamés (reste au frigo)
 
-Pour une conserve de tomates dont on n’a utilisé que la moitié : on sort la boîte du stock, et **le reste est suivi à part**, avec sa propre date limite.
+Pour un produit réglé **Se garde une fois entamé**, chaque sortie de stock (− dans les placards, scan en mode **− Sortie**, bouton **Sortir** du mode **Choisir**) demande :
 
-- **Où** : le bouton ◐ à droite de chaque ligne de produit, le bouton **Sortir en partie** de la fiche ou du scanner (mode « Choisir »), ou **Entamé** juste après un scan en mode **− Sortie**.
-- **Dans le dialogue** : quantité sortie, part qui reste (¼, ½, ¾ ou un pourcentage libre), nombre de jours pour le finir, et rangement du reste (le frigo par défaut). Les valeurs proposées viennent de la **fiche du produit** (voir **Produit entamé** plus haut) ; elles se changent à chaque fois si besoin.
-- **Effet** : le stock baisse d’une unité (les unités datées les plus proches partent en premier) et un **reste ouvert** apparaît (« 0,5 boîte · Frigo, DLC dans 4 jours »). Il ne compte pas dans le stock : l’alerte de rachat reste calculée sur les unités fermées.
-- **Suivi** : une étiquette **entamé** s’affiche sur la ligne du produit ; la fiche liste les **Restes ouverts** avec un bouton **Terminé** ; la cloche prévient `DLC_WARN_DAYS` jours avant la date (« Tomates (entamé) : à finir ») et propose **Terminé** pour le retirer.
+- **Tout consommé** : sortie classique ;
+- **Entamé, je garde le reste** : on ajuste la part gardée (raccourcis ¼ ½ ¾…), le rangement et la date limite, préremplis avec les réglages du produit.
+
+L’unité entamée sort du stock du produit d’origine (le seuil d’alerte et la liste de courses ne comptent que les unités non entamées), et le reste apparaît comme un produit **« Conserve de tomate (reste) »** dans le rangement choisi, avec l’étiquette **Entamé** et sa propre DLC, suivie par la cloche comme les autres. Le produit d’origine affiche « + ½ entamé » sous son nom. Un reste au même endroit est complété plutôt que dupliqué, et il disparaît tout seul quand son stock arrive à 0.
 
 ## Notifications (cloche)
 
 La cloche, en haut à droite à côté du profil, rassemble :
 
-- les **restes ouverts à finir** (« Tomates (entamé) : à finir ») : **Terminé** les retire ;
 - les **dates limites proches ou dépassées** (« Yaourt nature : bientôt périmé, Périme dans 2 jours ») : un appui ouvre la fiche, **Retirer** propose « Consommé ou jeté » (le lot sort du stock) ou « Enlever seulement la date » ;
 - les **produits à racheter** (« Racheter Lait ») : un appui ouvre les Courses.
 
@@ -161,7 +161,7 @@ Projet : `fond-de-placard-5eb12`.
 2. **Authentication** › Paramètres › **Domaines autorisés** : ajouter le domaine GitHub Pages, par ex. `maximemons.github.io`.
 3. **Authentication** › Modèles : passer les e-mails (confirmation d’adresse, réinitialisation du mot de passe) en **français** si besoin.
 4. **Firestore Database** : créer la base (mode production, région `eur3` ou `europe-west` conseillée).
-5. Publier les règles de `firestore.rules` (à republier après chaque mise à jour du fichier : la dernière version valide aussi les champs `opened` et `barcodeQty`) : console Firestore › **Règles** (coller puis Publier), ou en ligne de commande :
+5. Publier les règles de `firestore.rules` : console Firestore › **Règles** (coller puis Publier), ou en ligne de commande :
 
 ```
 npm install -g firebase-tools
@@ -179,7 +179,7 @@ Aucun index composite n’est nécessaire. Firebase Storage n’est pas utilisé
 
 Tous les chemins sont relatifs : l’appli fonctionne dans un sous-dossier, sans compilation. Le fichier `.nojekyll` évite le traitement Jekyll.
 
-À chaque mise en ligne, incrémenter `VERSION` dans `sw.js` pour que les téléphones récupèrent la nouvelle version.
+Après une mise à jour de `firestore.rules`, republier les règles (étape 5). À chaque mise en ligne, incrémenter `VERSION` dans `sw.js` pour que les téléphones récupèrent la nouvelle version.
 
 En local : `python3 -m http.server` dans le dossier, puis `http://localhost:8000` (la caméra fonctionne sur `localhost`).
 
@@ -233,10 +233,10 @@ households/{hid}                   name, ownerUid, memberUids[], members{uid: {e
                                    invitedEmails[], categories[{id, name, icon}], listmeLink,
                                    lastInventoryAt, lastInventoryBy
 households/{hid}/products/{id}     name, brand, format, emoji, unit, categoryId, qty, barcodes[],
-                                   barcodeQty{code: unités par scan}, openedDays, openedFraction,
-                                   openedCategoryId, opened[{id, qty, date, categoryId}],
                                    alert, threshold, restockQty, listName, imageUrl, source,
                                    hasPhoto, photoAt, sentAt, boughtLevel, lots[{id, date, qty}],
+                                   packs{code: qty}, keepOpened, openedCategoryId, openedDays,
+                                   openedPortion, openedFrom (reste entamé : id du produit d’origine),
                                    createdAt, updatedAt, updatedBy
 households/{hid}/images/{id}       data (photo compressée, data URL JPEG)
 ```

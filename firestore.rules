@@ -82,10 +82,14 @@ service cloud.firestore {
           && request.resource.data.barcodes is list && request.resource.data.barcodes.size() <= 30
           && (!('lots' in request.resource.data)
               || (request.resource.data.lots is list && request.resource.data.lots.size() <= 60))
-          && (!('opened' in request.resource.data)
-              || (request.resource.data.opened is list && request.resource.data.opened.size() <= 30))
-          && (!('barcodeQty' in request.resource.data)
-              || request.resource.data.barcodeQty is map);
+          // Quantité par code-barres (packs) : { code: nombre }
+          && (!('packs' in request.resource.data)
+              || (request.resource.data.packs is map && request.resource.data.packs.size() <= 30))
+          // Réglages « produit entamé »
+          && (!('openedDays' in request.resource.data)
+              || (request.resource.data.openedDays is number
+                  && request.resource.data.openedDays >= 0 && request.resource.data.openedDays <= 365))
+          && (!('openedFrom' in request.resource.data) || request.resource.data.openedFrom is string);
       }
 
       match /images/{imageId} {
