@@ -1,0 +1,67 @@
+# Notifications push de Fond de placard : reçues même appli et navigateur fermés.
+# GitHub lance cette tâche toutes les 20 minutes (gratuit sur un dépôt public) ; elle calcule
+# les alertes de chaque foyer et envoie les nouvelles aux téléphones abonnés. Voir le README,
+# section « Notifications push », pour la mise en route (2 secrets à créer).
+name: Notifications push
+
+on:
+  schedule:
+    # Les horaires planifiés de GitHub peuvent avoir quelques minutes de retard.
+    - cron: "7,27,47 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Envoyer une notification de test à tous les appareils abonnés"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write   # uniquement pour garder la tâche planifiée active (étape « Rester actif »)
+
+concurrency:
+  group: push-notifications
+  cancel-in-progress: false
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            js
+            push
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: push/package-lock.json
+
+      - name: Dépendances
+        working-directory: push
+        run: npm ci --omit=dev --no-audit --no-fund
+
+      - name: Envoyer les notifications
+        working-directory: push
+        env:
+          TZ: Europe/Paris
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
+          VAPID_SUBJECT: ${{ vars.VAPID_SUBJECT }}
+          QUIET_START: ${{ vars.QUIET_START || '22' }}
+          QUIET_END: ${{ vars.QUIET_END || '7' }}
+          PUSH_TEST: ${{ inputs.test && 'true' || 'false' }}
+        run: node send.mjs
+
+      # GitHub met en pause les tâches planifiées d'un dépôt public sans activité depuis 60 jours.
+      # Réactiver la tâche à chaque passage évite que les notifications s'arrêtent sans prévenir.
+      - name: Rester actif
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/push.yml/enable" --silent
