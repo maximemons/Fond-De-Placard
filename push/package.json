@@ -1,0 +1,16 @@
+{
+  "name": "fond-de-placard-push",
+  "private": true,
+  "type": "module",
+  "description": "Envoi des notifications push de Fond de placard (lancé par GitHub Actions)",
+  "scripts": {
+    "send": "node send.mjs"
+  },
+  "engines": {
+    "node": ">=22.12"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.0",
+    "web-push": "^3.6.7"
+  }
+}
