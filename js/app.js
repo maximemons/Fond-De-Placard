@@ -19,7 +19,7 @@ import {
   packOf, isLeftover, leftoversOf, canKeepLeftover, keepLeftover, DEFAULT_OPENED_DAYS, DEFAULT_OPENED_PORTION
 } from "./store.js";
 import { lotsOf, lotsTotal, nextLot, daysUntil, dlcShort, dlcText, fmtDlc, todayStr, DLC_WARN_DAYS } from "./dlc.js";
-import { initNotifications, refreshNotifications } from "./notifications.js";
+import { initNotifications, refreshNotifications, detachPushBeforeSignOut } from "./notifications.js";
 import { UNITS, unitOf, stepOf, qtyLabel, FRESH, CATEGORY_ICONS } from "./catalog.js";
 import { openScanner } from "./scanner.js";
 import { lookupBarcode, isValidCode } from "./lookup.js";
@@ -1662,6 +1662,7 @@ async function logoutFlow() {
   });
   if (!ok) return;
   location.hash = "#/";
+  await detachPushBeforeSignOut();
   signOut(auth);
 }
 
@@ -2017,7 +2018,7 @@ function showOnboarding(invites) {
       watch(hid);
     } catch { showOffline(); }
   };
-  $("[data-logout]", inner).onclick = () => signOut(auth);
+  $("[data-logout]", inner).onclick = async () => { await detachPushBeforeSignOut(); signOut(auth); };
 }
 
 onHouseholdLost(() => {
