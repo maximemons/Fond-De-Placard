@@ -1,6 +1,6 @@
 // Service worker : l'appli démarre sans réseau (cave, sous-sol, magasin mal couvert).
 // À chaque mise en ligne, incrémenter VERSION pour que les téléphones récupèrent la nouvelle version.
-const VERSION = "fdp-v8";
+const VERSION = "fdp-v9";
 
 const SHELL = [
   "./",
@@ -16,6 +16,9 @@ const SHELL = [
   "./js/inventory.js",
   "./js/dlc.js",
   "./js/notifications.js",
+  "./js/alerts.js",
+  "./js/push.js",
+  "./js/push-config.js",
   "./js/products-ui.js",
   "./js/firebase-config.js",
   "./js/vendor/zxing.min.js",
@@ -78,6 +81,22 @@ self.addEventListener("fetch", event => {
     );
   }
   // Le reste (Firestore, authentification, Open Food Facts) passe directement par le réseau.
+});
+
+// Notification push envoyée par le serveur (push/send.mjs) : reçue même appli et navigateur fermés.
+self.addEventListener("push", event => {
+  let msg = {};
+  try { msg = event.data ? event.data.json() : {}; } catch { msg = { body: event.data?.text() || "" }; }
+  const title = msg.title || "Fond de placard";
+  const options = {
+    body: msg.body || "",
+    tag: msg.tag || "fdp-push",
+    icon: new URL("./icons/icon-192.png", self.registration.scope).href,
+    badge: new URL("./icons/icon-192.png", self.registration.scope).href,
+    lang: "fr",
+    data: { target: msg.target || "notifs" }
+  };
+  event.waitUntil(self.registration.showNotification(title, options));
 });
 
 // Appui sur une notification : on ramène l'appli au premier plan (ou on l'ouvre) sur la bonne vue.
