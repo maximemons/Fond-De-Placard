@@ -6,6 +6,7 @@ import { auth, db } from "./firebase-config.js";
 import { DEFAULT_CATEGORIES, stepOf } from "./catalog.js";
 import { newId, norm } from "./ui.js";
 import { lotsOf, trimLots, mergeLots, sameLots, isValidLot, expiringLots } from "./dlc.js";
+import { isLow, isBoughtAwaiting, needsRestock } from "./alerts.js";
 import {
   collection, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, onSnapshot, query, where,
   writeBatch, serverTimestamp, increment, arrayUnion, arrayRemove, deleteField
@@ -176,20 +177,8 @@ export const canKeepLeftover = p => !!p?.keepOpened && !isLeftover(p) && p.qty >
 export const DEFAULT_OPENED_DAYS = 4;
 export const DEFAULT_OPENED_PORTION = 0.5;
 
-export function isLow(p) {
-  return !!p.alert && p.qty <= (Number(p.threshold) || 0);
-}
-
-/** Acheté depuis l'alerte, mais toujours sous le seuil : on ne le redemande pas
- *  tant que le stock n'est pas redescendu sous le niveau atteint après l'achat. */
-export function isBoughtAwaiting(p) {
-  return p.boughtLevel !== null && p.boughtLevel !== undefined && p.qty >= Number(p.boughtLevel);
-}
-
-/** Sous le seuil et pas encore racheté : à mettre sur la liste de courses. */
-export function needsRestock(p) {
-  return isLow(p) && !isBoughtAwaiting(p);
-}
+// Règles d'alerte de stock : définies dans alerts.js (partagé avec le serveur d'envoi push).
+export { isLow, isBoughtAwaiting, needsRestock };
 
 export function lowProducts() {
   return state.products.filter(needsRestock);
