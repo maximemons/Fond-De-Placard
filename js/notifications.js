@@ -1,15 +1,24 @@
 // Cloche de l'en-tête : produits à racheter et dates limites proches.
-// Les notifications sont calculées en direct à partir du placard (rien n'est stocké côté serveur) ;
-// seules les notifications déjà vues sont mémorisées sur l'appareil, pour la pastille.
-// Chaque nouvelle notification de la cloche déclenche aussi une notification du navigateur
-// (si l'utilisateur l'a activée sur cet appareil depuis le panneau de la cloche).
+// Les notifications sont calculées en direct à partir du placard (alerts.js) ; seules les
+// notifications déjà vues sont mémorisées sur l'appareil, pour la pastille.
+// Notifications du téléphone (activées depuis le panneau de la cloche, par appareil) :
+// - push : si le serveur d'envoi est configuré (push-config.js + GitHub Actions), l'appareil
+//   s'abonne et reçoit les alertes même appli et navigateur fermés ;
+// - local : sinon, l'appli affiche elle-même les nouvelles alertes tant qu'elle est ouverte.
+// Appli ouverte, c'est toujours l'appli qui notifie tout de suite, et elle le signale au serveur
+// pour qu'il ne renvoie pas la même alerte.
 
 import { $, $$, esc, fmtDate, openSheet, persist, toast, choiceDialog } from "./ui.js";
-import { state, lowProducts, consumeLot, dropLot } from "./store.js";
-import { expiringLots, daysUntil, dlcText, fmtDlc, DLC_WARN_DAYS } from "./dlc.js";
+import { state, consumeLot, dropLot } from "./store.js";
+import { dlcText, fmtDlc, DLC_WARN_DAYS } from "./dlc.js";
 import { qtyLabel } from "./catalog.js";
-import { thumbHtml, hydrateThumbs, stockText, byName } from "./products-ui.js";
+import { thumbHtml, hydrateThumbs, stockText } from "./products-ui.js";
 import { openProductSheet } from "./app.js";
+import { computeAlerts, notificationsFor } from "./alerts.js";
+import {
+  pushSupported, pushConfigured, pushActive, pushReady, pushAlreadySent,
+  syncPush, markPushSent, stopPush, onPushChange
+} from "./push.js";
 
 const seenKey = () => `fdp:notifs-seen:${state.hid}`;
 
@@ -20,11 +29,10 @@ function saveSeen(set) {
   try { localStorage.setItem(seenKey(), JSON.stringify([...set])); } catch { /* stockage plein */ }
 }
 
-/* ---------- Notifications du navigateur ---------- */
+/* ---------- Notifications du téléphone ---------- */
 
 const PREF_KEY = "fdp:browser-notifs";            // "on" | "off", par appareil
 const pushedKey = () => `fdp:notifs-pushed:${state.hid}`;
-const MAX_SEPARATE = 3;                           // au-delà, une seule notification récapitulative
 
 export function browserNotifsSupported() {
   return "Notification" in window && window.isSecureContext;
@@ -45,23 +53,7 @@ function savePushed(set) {
   try { localStorage.setItem(pushedKey(), JSON.stringify([...set])); } catch { /* stockage plein */ }
 }
 
-function notifContent(n) {
-  const { p } = n;
-  if (n.kind === "dlc") {
-    return {
-      title: `${p.name} : ${n.stage === "over" ? "périmé" : "bientôt périmé"}`,
-      body: `${dlcText(n.lot.date)} · ${qtyLabel(n.lot.qty, p.unit)} · DLC ${fmtDlc(n.lot.date)}`,
-      target: "notifs"
-    };
-  }
-  return {
-    title: `Racheter ${p.listName || p.name}`,
-    body: p.sentAt ? "Déjà sur la liste de courses" : `Reste ${stockText(p)}`,
-    target: "courses"
-  };
-}
-
-async function showBrowserNotif(title, { body, tag, target }) {
+async function showBrowserNotif({ title, body, tag, target }) {
   const options = {
     body,
     tag,
@@ -81,44 +73,51 @@ async function showBrowserNotif(title, { body, tag, target }) {
   } catch { /* navigateur qui refuse : la cloche reste la référence */ }
 }
 
-/** Envoie au navigateur les notifications apparues depuis le dernier passage. */
+/* Abonnement push de l'appareil, (re)fait une fois par compte et par foyer. */
+let pushSyncedFor = "";
+let pushSyncing = false;
+let pushFailed = false;
+const pushWanted = () => browserNotifsOn() && pushSupported() && !pushFailed;
+
+function ensurePush(list) {
+  if (!browserNotifsOn() || !pushSupported() || pushSyncing) return;
+  const want = `${state.user?.uid}|${state.hid}`;
+  if (pushSyncedFor === want) return;
+  pushSyncing = true;
+  syncPush(list.map(n => n.key))
+    .then(() => { pushFailed = false; })
+    .catch(err => { console.warn("Push :", err); pushFailed = true; })
+    .finally(() => { pushSyncedFor = want; pushSyncing = false; refreshNotifications(); renderPushRow(); });
+}
+
+/** Envoie au téléphone les notifications apparues depuis le dernier passage. */
 function pushBrowserNotifs(list, seen) {
+  ensurePush(list);
+  // Push en cours d'activation : on attend la liste de ce que le serveur a déjà envoyé,
+  // pour ne pas montrer deux fois la même alerte.
+  if (pushWanted() && !pushReady()) return;
+
   const active = new Set(list.map(n => n.key));
   const pushed = loadPushed();
   let changed = false;
   // Une notification disparue puis revenue sera signalée à nouveau.
   for (const k of pushed) if (!active.has(k)) { pushed.delete(k); changed = true; }
 
-  const fresh = list.filter(n => !pushed.has(n.key));
+  // Déjà signalée ici, ou déjà envoyée par le serveur pendant que l'appli était fermée.
+  const fresh = list.filter(n => !pushed.has(n.key) && !pushAlreadySent(n.key));
   for (const n of fresh) pushed.add(n.key);
   if (fresh.length) changed = true;
   if (changed) savePushed(pushed);
 
   if (!browserNotifsOn()) return;
+  // Le serveur n'a plus à les envoyer : l'appli s'en charge (ou elles sont déjà vues).
+  markPushSent(fresh.map(n => n.key));
   // Déjà vues dans la cloche (panneau ouvert) : inutile de les rappeler.
   const toShow = fresh.filter(n => !seen.has(n.key));
-  if (!toShow.length) return;
-
-  if (toShow.length > MAX_SEPARATE) {
-    const dlc = toShow.filter(n => n.kind === "dlc").length;
-    const restock = toShow.length - dlc;
-    const parts = [];
-    if (dlc) parts.push(`${dlc} date${dlc > 1 ? "s" : ""} limite${dlc > 1 ? "s" : ""}`);
-    if (restock) parts.push(`${restock} produit${restock > 1 ? "s" : ""} à racheter`);
-    showBrowserNotif(`${toShow.length} nouvelles notifications`, {
-      body: parts.join(" · "),
-      tag: "fdp-summary",
-      target: "notifs"
-    });
-    return;
-  }
-  for (const n of toShow) {
-    const { title, body, target } = notifContent(n);
-    showBrowserNotif(title, { body, tag: `fdp:${n.key}`, target });
-  }
+  for (const content of notificationsFor(toShow)) showBrowserNotif(content);
 }
 
-/** Active les notifications du navigateur (à appeler depuis un geste de l'utilisateur). */
+/** Active les notifications du téléphone (à appeler depuis un geste de l'utilisateur). */
 async function enableBrowserNotifs() {
   if (!browserNotifsSupported()) return false;
   let perm = Notification.permission;
@@ -131,9 +130,42 @@ async function enableBrowserNotifs() {
   }
   setBrowserPref("on");
   // Ce qui est déjà dans la cloche est connu : seules les prochaines seront envoyées.
-  if (state.hid) savePushed(new Set(computeNotifications().map(n => n.key)));
-  toast("Notifications activées sur cet appareil");
+  const keys = state.hid ? computeNotifications().map(n => n.key) : [];
+  if (state.hid) savePushed(new Set(keys));
+
+  if (pushSupported() && state.hid) {
+    pushSyncing = true;
+    try {
+      await syncPush(keys);
+      pushFailed = false;
+      toast("Notifications activées, même appli fermée");
+    } catch (err) {
+      console.warn("Push :", err);
+      pushFailed = true;
+      toast("Notifications activées (seulement quand l’appli est ouverte)");
+    } finally {
+      pushSyncedFor = `${state.user?.uid}|${state.hid}`;
+      pushSyncing = false;
+    }
+  } else {
+    toast("Notifications activées sur cet appareil");
+  }
+  refreshNotifications();
   return true;
+}
+
+async function disableBrowserNotifs() {
+  setBrowserPref("off");
+  pushSyncedFor = "";
+  pushFailed = false;
+  await stopPush();
+  toast("Notifications désactivées sur cet appareil");
+}
+
+/** À appeler avant la déconnexion : cet appareil ne reçoit plus les alertes du foyer. */
+export async function detachPushBeforeSignOut() {
+  pushSyncedFor = "";
+  await stopPush();
 }
 
 let pendingTarget = null;
@@ -151,6 +183,26 @@ function tryOpenPending() {
   openNotifications();
 }
 
+function browserRowHint() {
+  if (Notification.permission === "denied") {
+    return "Bloquées : autorise-les dans les réglages du navigateur pour ce site.";
+  }
+  if (!browserNotifsOn()) {
+    return pushSupported()
+      ? "Être prévenu sur ce téléphone dès qu’une alerte arrive, même appli fermée."
+      : "Être prévenu ici dès qu’une nouvelle alerte arrive dans la cloche (appli ouverte).";
+  }
+  if (pushActive()) return "Activées sur cet appareil, même quand l’appli est fermée.";
+  if (pushSyncing) return "Activation de l’envoi appli fermée…";
+  if (!pushConfigured()) return "Activées quand l’appli est ouverte (l’envoi appli fermée n’est pas encore configuré).";
+  if (!pushSupported()) {
+    return /iPhone|iPad/i.test(navigator.userAgent)
+      ? "Activées quand l’appli est ouverte. Pour les recevoir appli fermée, ouvre l’appli depuis l’écran d’accueil."
+      : "Activées quand l’appli est ouverte (ce navigateur ne reçoit pas les notifications appli fermée).";
+  }
+  return "Activées quand l’appli est ouverte (envoi appli fermée indisponible pour l’instant, nouvel essai au prochain lancement).";
+}
+
 function browserRowHtml() {
   if (!browserNotifsSupported()) {
     return `
@@ -164,26 +216,27 @@ function browserRowHtml() {
   return `
     <div class="switch-row">
       <span><strong>Notifications du téléphone</strong>
-      <small>${denied
-        ? "Bloquées : autorise-les dans les réglages du navigateur pour ce site."
-        : "Être prévenu ici dès qu’une nouvelle alerte arrive dans la cloche."}</small></span>
+      <small>${esc(browserRowHint())}</small></span>
       <label class="switch"><input type="checkbox" data-push-toggle ${on ? "checked" : ""} ${denied ? "disabled" : ""} aria-label="Notifications du téléphone"><span></span></label>
     </div>`;
 }
 
+let pushRowHost = null;
+
+function renderPushRow() {
+  if (pushRowHost?.isConnected) mountBrowserRow(pushRowHost);
+}
+
 function mountBrowserRow(host) {
+  pushRowHost = host;
   host.innerHTML = browserRowHtml();
   const input = $("[data-push-toggle]", host);
   if (!input) return;
   input.onchange = async () => {
-    if (input.checked) {
-      input.disabled = true;
-      await enableBrowserNotifs();
-      mountBrowserRow(host); // reflète l'état réel (autorisation accordée ou non)
-    } else {
-      setBrowserPref("off");
-      toast("Notifications désactivées sur cet appareil");
-    }
+    input.disabled = true;
+    if (input.checked) await enableBrowserNotifs();
+    else await disableBrowserNotifs();
+    mountBrowserRow(host); // reflète l'état réel (autorisation accordée ou non)
   };
 }
 
@@ -191,20 +244,7 @@ function mountBrowserRow(host) {
 
 /** Liste des notifications actives, les plus urgentes d'abord. */
 export function computeNotifications() {
-  const dlc = [];
-  for (const p of state.products) {
-    if (p.qty <= 0) continue;
-    for (const lot of expiringLots(p)) {
-      const days = daysUntil(lot.date);
-      const stage = days < 0 ? "over" : days === 0 ? "today" : "soon";
-      dlc.push({ key: `d:${p.id}:${lot.id}:${stage}`, kind: "dlc", stage, p, lot, days });
-    }
-  }
-  dlc.sort((a, b) => a.days - b.days || byName(a.p, b.p));
-  const restock = lowProducts()
-    .sort((a, b) => (!!a.sentAt - !!b.sentAt) || byName(a, b))
-    .map(p => ({ key: `r:${p.id}`, kind: "restock", p }));
-  return [...dlc, ...restock];
+  return computeAlerts(state.products);
 }
 
 let panelDraw = null;
@@ -338,6 +378,13 @@ export function initNotifications() {
   // Les dates avancent toutes seules : on recalcule au retour sur l'appli et régulièrement.
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshNotifications(); });
   setInterval(refreshNotifications, 15 * 60 * 1000);
+
+  // Abonnement push prêt ou liste « déjà envoyées » mise à jour : on recalcule.
+  onPushChange(() => { refreshNotifications(); renderPushRow(); });
+  // Échec d'abonnement (réseau…) : nouvel essai au retour sur l'appli.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && pushFailed) { pushFailed = false; pushSyncedFor = ""; refreshNotifications(); }
+  });
 
   // Appui sur une notification du navigateur (relayé par le service worker).
   navigator.serviceWorker?.addEventListener("message", e => {
